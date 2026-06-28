@@ -1,0 +1,16 @@
+{
+  "name": "ehealth-decision-registry",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dedicated on-chain registry of prescription decisions (separate EVM node)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "ethers": "^6.13.2",
+    "express": "^4.19.2",
+    "ganache": "^7.9.2",
+    "solc": "0.8.26"
+  }
+}

@@ -1,15 +1,14 @@
-# Remix compiler artifacts
-**/artifacts/
-**/artifacts/**
+node_modules/
+npm-debug.log
+*.log
 
-# Remix plugin state folders
+# Remix / Solidity artifacts
+**/artifacts/
 deps/
 states/
-
-# Debug info
 *.dbg.json
 *.tsbuildinfo
 
-# Optional
+# Env
 .env
 .env.local
