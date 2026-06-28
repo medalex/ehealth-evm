@@ -1,14 +1,17 @@
-// Decision Registry node: a dedicated local EVM (separate from the DKG chain) running an
-// immutable on-chain registry of prescription decisions, with a thin HTTP API so the
-// pharmacy can record/query decisions on-chain.
+// Decision Registry node: a dedicated local EVM (separate from the DKG chain) that runs
+//   1. a Groth16 verifier contract (proof verification on-chain), and
+//   2. an immutable DecisionRegistry contract (append-only decision log + replay guard),
+// behind a thin HTTP API so the pharmacy can verify+record decisions on-chain.
 //
-//   POST /record           { stmtHash, outcome }  → writes (stmtHash, outcome) on-chain
-//   GET  /decision/:hash                            → { recorded: bool }
-//   GET  /address                                   → { address, chainId }
+//   POST /verify-and-record { proof, publicSignals } → on-chain verifyProof; if valid,
+//                                                       records (stmtHash, outcome). 409 = replay.
+//   POST /record            { stmtHash, outcome }     → records a decision directly
+//   GET  /decision/:hash                               → { recorded: bool }
+//   GET  /address                                      → { registry, verifier, chainId }
 //   GET  /health
 //
-// stmtHash is a BN254 field element (decimal string from the proof); it is mapped to a
-// bytes32 leaf for on-chain storage.
+// Public-signal layout (nPublic = 20): index 0 = outcome, index 1 = stmtHash.
+// stmtHash is a BN254 field element (decimal string); it maps to a bytes32 leaf on-chain.
 
 const fs = require('fs');
 const path = require('path');
@@ -16,18 +19,26 @@ const solc = require('solc');
 const ganache = require('ganache');
 const { ethers } = require('ethers');
 const express = require('express');
+const snarkjs = require('snarkjs');
 
 const RPC_PORT = Number(process.env.RPC_PORT || 8546);
 const HTTP_PORT = Number(process.env.HTTP_PORT || 3010);
 const CHAIN_ID = Number(process.env.CHAIN_ID || 31338); // distinct from the DKG chain
-// Deterministic dev mnemonic (local-only chain) — gives a stable deployer + address.
+// Deterministic dev mnemonic (local-only chain) — gives a stable deployer + addresses.
 const MNEMONIC = process.env.MNEMONIC || 'test test test test test test test test test test test junk';
 
-function compileContract() {
-  const source = fs.readFileSync(path.join(__dirname, 'contracts', 'DecisionRegistry.sol'), 'utf8');
+const IDX_OUTCOME = 0;
+const IDX_STMT_HASH = 1;
+
+// Compiles DecisionRegistry.sol + Verifier.sol together and returns each artifact.
+function compileContracts() {
+  const read = (f) => fs.readFileSync(path.join(__dirname, 'contracts', f), 'utf8');
   const input = {
     language: 'Solidity',
-    sources: { 'DecisionRegistry.sol': { content: source } },
+    sources: {
+      'DecisionRegistry.sol': { content: read('DecisionRegistry.sol') },
+      'Verifier.sol': { content: read('Verifier.sol') },
+    },
     settings: {
       optimizer: { enabled: true, runs: 200 },
       outputSelection: { '*': { '*': ['abi', 'evm.bytecode.object'] } },
@@ -39,12 +50,25 @@ function compileContract() {
     errors.forEach((e) => console.error(e.formattedMessage));
     throw new Error('Solidity compilation failed');
   }
-  const c = out.contracts['DecisionRegistry.sol']['DecisionRegistry'];
-  return { abi: c.abi, bytecode: '0x' + c.evm.bytecode.object };
+  const pick = (file, name) => ({
+    abi: out.contracts[file][name].abi,
+    bytecode: '0x' + out.contracts[file][name].evm.bytecode.object,
+  });
+  return {
+    registry: pick('DecisionRegistry.sol', 'DecisionRegistry'),
+    verifier: pick('Verifier.sol', 'Groth16Verifier'),
+  };
+}
+
+async function deploy(artifact, wallet) {
+  const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
+  const contract = await factory.deploy();
+  await contract.waitForDeployment();
+  return contract;
 }
 
 async function main() {
-  const { abi, bytecode } = compileContract();
+  const artifacts = compileContracts();
 
   // 1. Start the dedicated EVM node.
   const server = ganache.server({
@@ -55,40 +79,57 @@ async function main() {
   await server.listen(RPC_PORT, '0.0.0.0');
   console.log(`[decision-registry] EVM node listening on :${RPC_PORT} (chainId ${CHAIN_ID})`);
 
-  // 2. Deploy the registry contract.
+  // 2. Deploy the verifier + registry contracts.
   const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`);
-  const wallet = ethers.Wallet.fromPhrase(MNEMONIC).connect(provider);
-  const factory = new ethers.ContractFactory(abi, bytecode, wallet);
-  const contract = await factory.deploy();
-  await contract.waitForDeployment();
-  const address = await contract.getAddress();
-  console.log(`[decision-registry] DecisionRegistry deployed at ${address}`);
+  // NonceManager tracks the nonce locally so sequential deploys/txs don't collide when
+  // ganache's pending-nonce lags behind (which otherwise lands both contracts on one address).
+  const wallet = new ethers.NonceManager(ethers.Wallet.fromPhrase(MNEMONIC).connect(provider));
+  const verifier = await deploy(artifacts.verifier, wallet);
+  const registry = await deploy(artifacts.registry, wallet);
+  const verifierAddr = await verifier.getAddress();
+  const registryAddr = await registry.getAddress();
+  console.log(`[decision-registry] Groth16Verifier deployed at ${verifierAddr}`);
+  console.log(`[decision-registry] DecisionRegistry deployed at ${registryAddr}`);
 
   const toBytes32 = (dec) => ethers.toBeHex(BigInt(dec), 32);
 
+  // On-chain Groth16 verification of (proof, publicSignals) via the verifier contract.
+  async function verifyOnChain(proof, publicSignals) {
+    const calldata = await snarkjs.groth16.exportSolidityCallData(proof, publicSignals);
+    const [a, b, c, input] = JSON.parse('[' + calldata + ']');
+    return verifier.verifyProof(a, b, c, input);
+  }
+
   // 3. HTTP API.
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '1mb' }));
 
-  app.get('/health', (_req, res) => res.json({ ok: true, address, chainId: CHAIN_ID, rpcPort: RPC_PORT }));
-  app.get('/address', (_req, res) => res.json({ address, chainId: CHAIN_ID }));
+  app.get('/health', (_req, res) =>
+    res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
+  app.get('/address', (_req, res) =>
+    res.json({ registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
 
-  app.post('/record', async (req, res) => {
+  // Verify a proof on-chain and, if valid, record the decision.
+  app.post('/verify-and-record', async (req, res) => {
     try {
-      const { stmtHash, outcome } = req.body || {};
-      if (stmtHash === undefined || stmtHash === null) {
-        return res.status(400).json({ error: 'stmtHash is required' });
+      const { proof, publicSignals } = req.body || {};
+      if (!proof || !Array.isArray(publicSignals)) {
+        return res.status(400).json({ error: 'proof and publicSignals[] are required' });
       }
-      const h = toBytes32(stmtHash);
-      if (await contract.isRecorded(h)) {
+      const valid = await verifyOnChain(proof, publicSignals);
+      if (!valid) return res.json({ verified: false });
+
+      const outcome = String(publicSignals[IDX_OUTCOME]) === '1';
+      const h = toBytes32(publicSignals[IDX_STMT_HASH]);
+      if (await registry.isRecorded(h)) {
         return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
       }
-      const tx = await contract.record(h, !!outcome);
+      const tx = await registry.record(h, outcome);
       const receipt = await tx.wait();
       res.json({
-        recorded: true,
+        verified: true,
+        outcome,
         stmtHash: h,
-        outcome: !!outcome,
         txHash: receipt.hash,
         blockNumber: receipt.blockNumber,
       });
@@ -97,20 +138,46 @@ async function main() {
     }
   });
 
-  app.get('/decision/:stmtHash', async (req, res) => {
+  // Record a decision directly (without on-chain proof verification).
+  app.post('/record', async (req, res) => {
     try {
-      const h = toBytes32(req.params.stmtHash);
-      res.json({ stmtHash: h, recorded: await contract.isRecorded(h) });
+      const { stmtHash, outcome } = req.body || {};
+      if (stmtHash === undefined || stmtHash === null) {
+        return res.status(400).json({ error: 'stmtHash is required' });
+      }
+      const h = toBytes32(stmtHash);
+      if (await registry.isRecorded(h)) {
+        return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
+      }
+      const tx = await registry.record(h, !!outcome);
+      const receipt = await tx.wait();
+      res.json({ recorded: true, stmtHash: h, outcome: !!outcome, txHash: receipt.hash, blockNumber: receipt.blockNumber });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
   });
 
-  app.listen(HTTP_PORT, () =>
+  app.get('/decision/:stmtHash', async (req, res) => {
+    try {
+      const h = toBytes32(req.params.stmtHash);
+      res.json({ stmtHash: h, recorded: await registry.isRecorded(h) });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
+  const listener = app.listen(HTTP_PORT, () =>
     console.log(`[decision-registry] HTTP API listening on :${HTTP_PORT}`));
+
+  // Allow tests / callers to shut down cleanly.
+  return { server, listener, verifierAddr, registryAddr };
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = { main };
