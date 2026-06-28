@@ -103,6 +103,12 @@ async function main() {
   // 3. HTTP API.
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+  // Allow the browser-based monitor (served from another origin) to read status/log.
+  app.use((_req, res, next) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.header('Access-Control-Allow-Headers', 'Content-Type');
+    next();
+  });
 
   app.get('/health', (_req, res) =>
     res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
@@ -163,6 +169,24 @@ async function main() {
       res.json({ stmtHash: h, recorded: await registry.isRecorded(h) });
     } catch (e) {
       res.status(400).json({ error: e.message });
+    }
+  });
+
+  // Full on-chain decision log: every DecisionRecorded event in the registry.
+  app.get('/decisions', async (_req, res) => {
+    try {
+      const logs = await registry.queryFilter(registry.filters.DecisionRecorded());
+      const decisions = logs.map((l) => ({
+        stmtHash: l.args.stmtHash,
+        outcome: l.args.outcome,
+        verifier: l.args.verifier,
+        timestamp: Number(l.args.timestamp),
+        blockNumber: l.blockNumber,
+        txHash: l.transactionHash,
+      }));
+      res.json({ count: decisions.length, registry: registryAddr, decisions });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
     }
   });
 

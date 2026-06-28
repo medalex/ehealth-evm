@@ -78,3 +78,13 @@ test('record + decision: direct on-chain registry path', async () => {
   const again = await post('/record', { stmtHash: stmt, outcome: true });
   assert.strictEqual(again.status, 409);
 });
+
+test('decisions: on-chain log lists every recorded decision', async () => {
+  const r = await (await fetch(BASE + '/decisions')).json();
+  // The verified proof + the direct record above are both logged.
+  assert.ok(r.count >= 2, `expected >= 2 decisions, got ${r.count}`);
+  assert.ok(
+    r.decisions.every(
+      (d) => d.stmtHash.startsWith('0x') && typeof d.blockNumber === 'number'),
+    'each decision carries a bytes32 stmtHash and a block number');
+});
