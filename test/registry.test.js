@@ -39,6 +39,16 @@ test('health reports both deployed contracts', async () => {
   assert.match(r.verifier, /^0x[0-9a-fA-F]{40}$/);
 });
 
+test('verify (view): valid proof verifies on-chain without recording', async () => {
+  const res = await post('/verify', fixture);
+  assert.strictEqual(res.status, 200);
+  const j = await res.json();
+  assert.strictEqual(j.verified, true);
+  // It must NOT have been recorded (no write on the view-only path).
+  const d = await (await fetch(BASE + '/decision/' + fixture.publicSignals[1])).json();
+  assert.strictEqual(d.recorded, false);
+});
+
 test('verify-and-record: valid proof verifies on-chain and is recorded', async () => {
   const res = await post('/verify-and-record', fixture);
   assert.strictEqual(res.status, 200);

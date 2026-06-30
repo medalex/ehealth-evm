@@ -115,6 +115,20 @@ async function main() {
   app.get('/address', (_req, res) =>
     res.json({ registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
 
+  // Verify a proof on-chain WITHOUT recording (view only). Used before consent is checked,
+  // so the registry receives only decisions that are actually acted on (dispensed).
+  app.post('/verify', async (req, res) => {
+    try {
+      const { proof, publicSignals } = req.body || {};
+      if (!proof || !Array.isArray(publicSignals)) {
+        return res.status(400).json({ error: 'proof and publicSignals[] are required' });
+      }
+      res.json({ verified: await verifyOnChain(proof, publicSignals) });
+    } catch (e) {
+      res.status(400).json({ error: e.message });
+    }
+  });
+
   // Verify a proof on-chain and, if valid, record the decision.
   app.post('/verify-and-record', async (req, res) => {
     try {
