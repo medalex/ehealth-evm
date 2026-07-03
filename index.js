@@ -38,6 +38,7 @@ function compileContracts() {
     sources: {
       'DecisionRegistry.sol': { content: read('DecisionRegistry.sol') },
       'Verifier.sol': { content: read('Verifier.sol') },
+      'MinimalGovernance.sol': { content: read('MinimalGovernance.sol') },
     },
     settings: {
       optimizer: { enabled: true, runs: 200 },
@@ -57,12 +58,13 @@ function compileContracts() {
   return {
     registry: pick('DecisionRegistry.sol', 'DecisionRegistry'),
     verifier: pick('Verifier.sol', 'Groth16Verifier'),
+    governance: pick('MinimalGovernance.sol', 'MinimalGovernance'),
   };
 }
 
-async function deploy(artifact, wallet) {
+async function deploy(artifact, wallet, args = []) {
   const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, wallet);
-  const contract = await factory.deploy();
+  const contract = await factory.deploy(...args);
   await contract.waitForDeployment();
   return contract;
 }
@@ -77,7 +79,7 @@ async function main() {
     logging: { quiet: true },
   });
   await server.listen(RPC_PORT, '0.0.0.0');
-  console.log(`[decision-registry] EVM node listening on :${RPC_PORT} (chainId ${CHAIN_ID})`);
+  console.log(`[evm] EVM node listening on :${RPC_PORT} (chainId ${CHAIN_ID})`);
 
   // 2. Deploy the verifier + registry contracts.
   const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`);
@@ -88,8 +90,31 @@ async function main() {
   const registry = await deploy(artifacts.registry, wallet);
   const verifierAddr = await verifier.getAddress();
   const registryAddr = await registry.getAddress();
-  console.log(`[decision-registry] Groth16Verifier deployed at ${verifierAddr}`);
-  console.log(`[decision-registry] DecisionRegistry deployed at ${registryAddr}`);
+  console.log(`[evm] Groth16Verifier deployed at ${verifierAddr}`);
+  console.log(`[evm] DecisionRegistry deployed at ${registryAddr}`);
+
+  // Minimal governance DAO (k-of-n) over clinical policies (theory T).
+  // Members are the first DAO_MEMBERS accounts of the dev mnemonic; DAO_THRESHOLD votes approve.
+  const DAO_MEMBERS = Number(process.env.DAO_MEMBERS || 3);
+  // Quorum as a PERCENTAGE of members — the single knob to change (default 60%).
+  // threshold = ceil(members * percent / 100). DAO_THRESHOLD, if set, overrides with an absolute k.
+  const DAO_PERCENT = Number(process.env.DAO_PERCENT || 60);
+  const DAO_THRESHOLD = process.env.DAO_THRESHOLD
+    ? Number(process.env.DAO_THRESHOLD)
+    : Math.max(1, Math.ceil((DAO_MEMBERS * DAO_PERCENT) / 100));
+  const memberWallets = Array.from({ length: DAO_MEMBERS }, (_, i) =>
+    new ethers.NonceManager(
+      ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, `m/44'/60'/0'/0/${i}`).connect(provider),
+    ),
+  );
+  const memberAddrs = await Promise.all(memberWallets.map((w) => w.getAddress()));
+  const governance = await deploy(artifacts.governance, wallet, [memberAddrs, DAO_THRESHOLD]);
+  const governanceAddr = await governance.getAddress();
+  console.log(`[evm] MinimalGovernance deployed at ${governanceAddr} (${DAO_THRESHOLD}-of-${DAO_MEMBERS}, quorum ${DAO_PERCENT}%)`);
+
+  // Canonical policy commitment (single source of truth; mfssia posts the same fields).
+  const policyHash = (p) =>
+    ethers.id([p.code, p.medicationCode, p.clinicalCondition, String(p.comparisonOperator), String(p.threshold)].join('|'));
 
   const toBytes32 = (dec) => ethers.toBeHex(BigInt(dec), 32);
 
@@ -111,9 +136,64 @@ async function main() {
   });
 
   app.get('/health', (_req, res) =>
-    res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
+    res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, chainId: CHAIN_ID }));
   app.get('/address', (_req, res) =>
-    res.json({ registry: registryAddr, verifier: verifierAddr, chainId: CHAIN_ID }));
+    res.json({ registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, chainId: CHAIN_ID }));
+
+  // ── Governance (minimal DAO over clinical policies) ─────────────────────────
+  const memberIdx = (v) => {
+    const i = Number(v ?? 0);
+    if (!Number.isInteger(i) || i < 0 || i >= memberWallets.length) throw new Error(`member must be 0..${memberWallets.length - 1}`);
+    return i;
+  };
+
+  // Is a policy DAO-approved? mfssia calls this before anchoring a policy in the DKG.
+  // Body: the clinical-policy fields { code, medicationCode, clinicalCondition, comparisonOperator, threshold }.
+  app.post('/governance/approved', async (req, res) => {
+    try {
+      const h = policyHash(req.body || {});
+      res.json({ approved: await governance.isApproved(h), policyHash: h });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // A DAO member proposes a policy for approval. Body: policy fields + { member: idx }.
+  app.post('/governance/propose', async (req, res) => {
+    try {
+      const i = memberIdx(req.body?.member);
+      const h = policyHash(req.body || {});
+      const tx = await governance.connect(memberWallets[i]).propose(h);
+      const receipt = await tx.wait();
+      const id = Number(await governance.proposalCount()) - 1;
+      res.json({ proposalId: id, policyHash: h, member: memberAddrs[i], txHash: receipt.hash });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // A DAO member votes on a proposal; on reaching the threshold the policy is approved.
+  // Body: { id, member: idx }.
+  app.post('/governance/vote', async (req, res) => {
+    try {
+      const i = memberIdx(req.body?.member);
+      const id = Number(req.body?.id);
+      if (!Number.isInteger(id)) return res.status(400).json({ error: 'id is required' });
+      const tx = await governance.connect(memberWallets[i]).vote(id);
+      const receipt = await tx.wait();
+      const p = await governance.proposals(id);
+      res.json({ proposalId: id, voter: memberAddrs[i], voteCount: Number(p.voteCount), approved: p.approved, policyHash: p.policyHash, txHash: receipt.hash });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // List proposals + DAO config.
+  app.get('/governance/proposals', async (_req, res) => {
+    try {
+      const n = Number(await governance.proposalCount());
+      const proposals = [];
+      for (let i = 0; i < n; i++) {
+        const p = await governance.proposals(i);
+        proposals.push({ id: i, policyHash: p.policyHash, voteCount: Number(p.voteCount), approved: p.approved, proposer: p.proposer });
+      }
+      res.json({ count: n, threshold: Number(await governance.threshold()), quorumPercent: DAO_PERCENT, members: memberAddrs, proposals });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
 
   // Verify a proof on-chain WITHOUT recording (view only). Used before consent is checked,
   // so the registry receives only decisions that are actually acted on (dispensed).
@@ -205,10 +285,10 @@ async function main() {
   });
 
   const listener = app.listen(HTTP_PORT, () =>
-    console.log(`[decision-registry] HTTP API listening on :${HTTP_PORT}`));
+    console.log(`[evm] HTTP API listening on :${HTTP_PORT}`));
 
   // Allow tests / callers to shut down cleanly.
-  return { server, listener, verifierAddr, registryAddr };
+  return { server, listener, verifierAddr, registryAddr, governanceAddr };
 }
 
 if (require.main === module) {
