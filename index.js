@@ -344,7 +344,7 @@ async function main() {
 
  <div class="panel"><div class="panel-head">Proposals — bridges & policies under governance</div>
    <table class="table table-sm mb-0"><thead><tr>
-     <th>#</th><th>Item</th><th>Votes</th><th>Status</th><th>Proposer</th><th>Hash</th></tr></thead>
+     <th>#</th><th>Item</th><th>Votes</th><th>Status</th><th>Vote</th><th>Proposer</th><th>Hash</th></tr></thead>
    <tbody id="props"></tbody></table></div>
 
  <div class="panel"><div class="panel-head">Voting log — who voted for what (on-chain events)</div>
@@ -362,18 +362,27 @@ async function main() {
    (p.members||[]).forEach((a,i)=>mi[a.toLowerCase()]='M'+i);
    document.getElementById('cfg').textContent=
      '· '+(p.members||[]).length+' members · quorum '+p.quorumPercent+'% ('+p.threshold+' votes)';
+   const nMembers=(p.members||[]).length;
    document.getElementById('props').innerHTML=(p.proposals||[]).map(x=>{
      const st=x.approved?'<span class="chip badge-a">✓ approved</span>':'<span class="chip badge-p">voting</span>';
      const item=x.label?x.label:'<span class="mono">'+x.policyHash.slice(0,14)+'…</span>'+(x.kind?' <span class="text-muted">('+x.kind+')</span>':'');
+     const votecell=x.approved?'<span class="no">—</span>':Array.from({length:nMembers},(_,i)=>
+       '<button class="btn btn-sm btn-outline-warning me-1 py-0 px-1" onclick="vote('+x.id+','+i+')">M'+i+'</button>').join('');
      return '<tr><td>'+x.id+'</td><td>'+item+'</td><td>'+x.voteCount+'/'+p.threshold+'</td><td>'+st+
-       '</td><td class="mono">'+(mi[x.proposer.toLowerCase()]||short(x.proposer))+'</td><td class="mono">'+x.policyHash.slice(0,10)+'…</td></tr>';
-   }).join('')||'<tr><td colspan="6" class="text-muted text-center py-3">No proposals yet</td></tr>';
+       '</td><td>'+votecell+'</td><td class="mono">'+(mi[x.proposer.toLowerCase()]||short(x.proposer))+'</td><td class="mono">'+x.policyHash.slice(0,10)+'…</td></tr>';
+   }).join('')||'<tr><td colspan="7" class="text-muted text-center py-3">No proposals yet</td></tr>';
    document.getElementById('log').innerHTML=(l.events||[]).slice().reverse().map(e=>{
      const who=e.voter?(mi[e.voter.toLowerCase()]||short(e.voter)):(e.actor?(mi[e.actor.toLowerCase()]||short(e.actor)):'');
      const label=e.label?(' — '+e.label):'';
      return '<tr><td>'+e.block+'</td><td class="ev-'+e.type+'">'+e.type+'</td><td>#'+e.id+label+
        '</td><td class="mono">'+who+'</td><td>'+(e.voteCount??'')+'</td></tr>';
    }).join('')||'<tr><td colspan="5" class="text-muted text-center py-3">No governance activity yet</td></tr>';
+ }
+ async function vote(id,member){
+   const r=await fetch('/governance/vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,member})});
+   const b=await r.json().catch(()=>({}));
+   if(!r.ok) alert('Vote failed: '+(b.error||('HTTP '+r.status)));
+   load();
  }
  load(); setInterval(load,5000);
 </script></body></html>`);
