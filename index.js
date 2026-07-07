@@ -147,11 +147,17 @@ async function main() {
     return i;
   };
 
+  // Off-chain, display-only metadata for a proposal hash (human label + kind),
+  // supplied by the proposer. Not committed on-chain; used by the DAO monitor.
+  const proposalMeta = new Map();
+
   // Is a policy DAO-approved? mfssia calls this before anchoring a policy in the DKG.
   // Body: the clinical-policy fields { code, medicationCode, clinicalCondition, comparisonOperator, threshold }.
   app.post('/governance/approved', async (req, res) => {
     try {
-      const h = policyHash(req.body || {});
+      // Accept either a raw commitment hash (bridges, computed by the caller) or
+      // the clinical-policy fields (hashed here).
+      const h = req.body?.hash || policyHash(req.body || {});
       res.json({ approved: await governance.isApproved(h), policyHash: h });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
@@ -160,10 +166,13 @@ async function main() {
   app.post('/governance/propose', async (req, res) => {
     try {
       const i = memberIdx(req.body?.member);
-      const h = policyHash(req.body || {});
+      const h = req.body?.hash || policyHash(req.body || {});
       const tx = await governance.connect(memberWallets[i]).propose(h);
       const receipt = await tx.wait();
       const id = Number(await governance.proposalCount()) - 1;
+      if (req.body?.label || req.body?.kind) {
+        proposalMeta.set(h, { label: req.body.label ?? null, kind: req.body.kind ?? null });
+      }
       res.json({ proposalId: id, policyHash: h, member: memberAddrs[i], txHash: receipt.hash });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
@@ -189,9 +198,36 @@ async function main() {
       const proposals = [];
       for (let i = 0; i < n; i++) {
         const p = await governance.proposals(i);
-        proposals.push({ id: i, policyHash: p.policyHash, voteCount: Number(p.voteCount), approved: p.approved, proposer: p.proposer });
+        const meta = proposalMeta.get(p.policyHash) || {};
+        proposals.push({
+          id: i, policyHash: p.policyHash, voteCount: Number(p.voteCount),
+          approved: p.approved, proposer: p.proposer,
+          label: meta.label ?? null, kind: meta.kind ?? null,
+        });
       }
       res.json({ count: n, threshold: Number(await governance.threshold()), quorumPercent: DAO_PERCENT, members: memberAddrs, proposals });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Chronological governance log reconstructed from on-chain events:
+  // who proposed, who voted (and the running count), and what got approved.
+  app.get('/governance/log', async (_req, res) => {
+    try {
+      const [proposed, voted, approved] = await Promise.all([
+        governance.queryFilter(governance.filters.Proposed()),
+        governance.queryFilter(governance.filters.Voted()),
+        governance.queryFilter(governance.filters.Approved()),
+      ]);
+      const events = [];
+      const label = (h) => proposalMeta.get(h)?.label ?? null;
+      for (const l of proposed)
+        events.push({ type: 'proposed', id: Number(l.args.id), hash: l.args.policyHash, label: label(l.args.policyHash), actor: l.args.proposer, block: l.blockNumber, txHash: l.transactionHash });
+      for (const l of voted)
+        events.push({ type: 'voted', id: Number(l.args.id), voter: l.args.voter, voteCount: Number(l.args.voteCount), block: l.blockNumber, txHash: l.transactionHash });
+      for (const l of approved)
+        events.push({ type: 'approved', id: Number(l.args.id), hash: l.args.policyHash, label: label(l.args.policyHash), block: l.blockNumber, txHash: l.transactionHash });
+      events.sort((a, b) => a.block - b.block || (a.type === 'proposed' ? -1 : 1));
+      res.json({ members: memberAddrs, threshold: Number(await governance.threshold()), quorumPercent: DAO_PERCENT, events });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -282,6 +318,65 @@ async function main() {
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
+  });
+
+  // ── DAO monitor page ────────────────────────────────────────────────────────
+  app.get('/dao', (_req, res) => {
+    res.type('html').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DAO Governance Monitor</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+ body{background:#0f1620;color:#e6edf3;font-size:.9rem}
+ .wrap{max-width:1100px;margin:0 auto;padding:1.2rem}
+ h1{font-size:1.1rem;font-weight:600}
+ .panel{background:#161f2c;border:1px solid #26313f;border-radius:8px;margin-bottom:1.1rem;overflow:hidden}
+ .panel-head{background:#1b2735;padding:.5rem .9rem;font-weight:600;font-size:.82rem;color:#9db4d0;border-bottom:1px solid #26313f}
+ table{font-size:.8rem;color:#e6edf3}
+ .table>:not(caption)>*>*{background:transparent;color:#e6edf3;border-color:#26313f}
+ .mono{font-family:monospace;font-size:.74rem;color:#8fb0d9}
+ .ok{color:#3fb950;font-weight:700}.no{color:#8b98a5}
+ .badge-a{background:#12331d;color:#3fb950}.badge-p{background:#33290f;color:#d6a015}
+ .chip{font-size:.7rem;padding:.15em .5em;border-radius:3px}
+ .ev-proposed{color:#58a6ff}.ev-voted{color:#d6a015}.ev-approved{color:#3fb950}
+</style></head><body><div class="wrap">
+ <h1>🏛 DAO Governance Monitor <small class="text-muted" id="cfg"></small></h1>
+
+ <div class="panel"><div class="panel-head">Proposals — bridges & policies under governance</div>
+   <table class="table table-sm mb-0"><thead><tr>
+     <th>#</th><th>Item</th><th>Votes</th><th>Status</th><th>Proposer</th><th>Hash</th></tr></thead>
+   <tbody id="props"></tbody></table></div>
+
+ <div class="panel"><div class="panel-head">Voting log — who voted for what (on-chain events)</div>
+   <table class="table table-sm mb-0"><thead><tr>
+     <th>Block</th><th>Event</th><th>Proposal</th><th>Actor</th><th>Count</th></tr></thead>
+   <tbody id="log"></tbody></table></div>
+</div>
+<script>
+ const short=a=>a?a.slice(0,6)+'…'+a.slice(-4):'';
+ const mi={};
+ async function load(){
+   const [p,l]=await Promise.all([
+     fetch('/governance/proposals').then(r=>r.json()),
+     fetch('/governance/log').then(r=>r.json())]);
+   (p.members||[]).forEach((a,i)=>mi[a.toLowerCase()]='M'+i);
+   document.getElementById('cfg').textContent=
+     '· '+(p.members||[]).length+' members · quorum '+p.quorumPercent+'% ('+p.threshold+' votes)';
+   document.getElementById('props').innerHTML=(p.proposals||[]).map(x=>{
+     const st=x.approved?'<span class="chip badge-a">✓ approved</span>':'<span class="chip badge-p">voting</span>';
+     const item=x.label?x.label:'<span class="mono">'+x.policyHash.slice(0,14)+'…</span>'+(x.kind?' <span class="text-muted">('+x.kind+')</span>':'');
+     return '<tr><td>'+x.id+'</td><td>'+item+'</td><td>'+x.voteCount+'/'+p.threshold+'</td><td>'+st+
+       '</td><td class="mono">'+(mi[x.proposer.toLowerCase()]||short(x.proposer))+'</td><td class="mono">'+x.policyHash.slice(0,10)+'…</td></tr>';
+   }).join('')||'<tr><td colspan="6" class="text-muted text-center py-3">No proposals yet</td></tr>';
+   document.getElementById('log').innerHTML=(l.events||[]).slice().reverse().map(e=>{
+     const who=e.voter?(mi[e.voter.toLowerCase()]||short(e.voter)):(e.actor?(mi[e.actor.toLowerCase()]||short(e.actor)):'');
+     const label=e.label?(' — '+e.label):'';
+     return '<tr><td>'+e.block+'</td><td class="ev-'+e.type+'">'+e.type+'</td><td>#'+e.id+label+
+       '</td><td class="mono">'+who+'</td><td>'+(e.voteCount??'')+'</td></tr>';
+   }).join('')||'<tr><td colspan="5" class="text-muted text-center py-3">No governance activity yet</td></tr>';
+ }
+ load(); setInterval(load,5000);
+</script></body></html>`);
   });
 
   const listener = app.listen(HTTP_PORT, () =>
