@@ -340,11 +340,64 @@ async function main() {
  .chip{font-size:.7rem;padding:.15em .5em;border-radius:3px}
  .ev-proposed{color:#58a6ff}.ev-voted{color:#d6a015}.ev-approved{color:#3fb950}
 </style></head><body><div class="wrap">
- <h1>🏛 DAO Governance Monitor <small class="text-muted" id="cfg"></small></h1>
+ <h1>🏛 DAO Governance Console <small class="text-muted" id="cfg"></small></h1>
 
- <div class="panel"><div class="panel-head">Proposals — bridges & policies under governance</div>
+ <div class="panel"><div class="panel-head">Governance actions</div>
+  <div class="p-2 row g-3">
+   <div class="col-md-4">
+     <div class="mono mb-1">① Normalize / test conflict</div>
+     <input id="nm" class="form-control form-control-sm mb-1" value="eGFR" placeholder="metric">
+     <div class="d-flex gap-1 mb-1">
+       <input id="nv" class="form-control form-control-sm" value="57" placeholder="value">
+       <input id="nu" class="form-control form-control-sm" value="mL/min" placeholder="unit">
+     </div>
+     <button class="btn btn-sm btn-primary w-100" onclick="doNormalize()">Normalize</button>
+     <div id="nmsg" class="small mt-1"></div>
+   </div>
+   <div class="col-md-4">
+     <div class="mono mb-1">② Propose bridge → DAO</div>
+     <input id="bm" class="form-control form-control-sm mb-1" value="eGFR" placeholder="metric">
+     <div class="d-flex gap-1 mb-1">
+       <input id="bf" class="form-control form-control-sm" value="mL/min" placeholder="from">
+       <input id="bt" class="form-control form-control-sm" value="mL/min/1.73m²" placeholder="to">
+       <input id="bx" class="form-control form-control-sm" value="0.91" placeholder="factor">
+     </div>
+     <button class="btn btn-sm btn-warning w-100" onclick="proposeBridge()">Propose bridge</button>
+     <div id="bmsg" class="small mt-1"></div>
+   </div>
+   <div class="col-md-4">
+     <div class="mono mb-1">③ Propose policy → DAO</div>
+     <input id="pc" class="form-control form-control-sm mb-1" value="pol:metformin-egfr" placeholder="code (pol:...)">
+     <div class="d-flex gap-1 mb-1">
+       <input id="pmed" class="form-control form-control-sm" value="metformin" placeholder="medication">
+       <input id="pcond" class="form-control form-control-sm" value="eGFR" placeholder="condition">
+     </div>
+     <div class="d-flex gap-1 mb-1">
+       <input id="pop" class="form-control form-control-sm" value=">=" placeholder="op" style="max-width:64px">
+       <input id="pth" class="form-control form-control-sm" value="30" placeholder="threshold">
+     </div>
+     <button class="btn btn-sm btn-warning w-100" onclick="proposePolicy()">Propose policy</button>
+     <div id="pmsg" class="small mt-1"></div>
+   </div>
+   <div class="col-md-4">
+     <div class="mono mb-1">④ Align term / test terminology conflict</div>
+     <div class="d-flex gap-1 mb-1">
+       <input id="ts" class="form-control form-control-sm" value="AllergyDB-Local" placeholder="system">
+       <input id="tc" class="form-control form-control-sm" value="PCN-001" placeholder="code">
+     </div>
+     <input id="ta" class="form-control form-control-sm mb-1" value="rx:Penicillin" placeholder="alignsTo (governed concept)">
+     <div class="d-flex gap-1">
+       <button class="btn btn-sm btn-primary w-50" onclick="doAlign()">Align</button>
+       <button class="btn btn-sm btn-warning w-50" onclick="proposeAlignment()">Propose</button>
+     </div>
+     <div id="tmsg" class="small mt-1"></div>
+   </div>
+  </div>
+ </div>
+
+ <div class="panel"><div class="panel-head">Proposals — vote, then Publish approved to DKG</div>
    <table class="table table-sm mb-0"><thead><tr>
-     <th>#</th><th>Item</th><th>Votes</th><th>Status</th><th>Vote</th><th>Proposer</th><th>Hash</th></tr></thead>
+     <th>#</th><th>Item</th><th>Votes</th><th>Status</th><th>Action</th><th>Proposer</th><th>Hash</th></tr></thead>
    <tbody id="props"></tbody></table></div>
 
  <div class="panel"><div class="panel-head">Voting log — who voted for what (on-chain events)</div>
@@ -353,8 +406,73 @@ async function main() {
    <tbody id="log"></tbody></table></div>
 </div>
 <script>
+ const MF='http://localhost:4000/api/rx-governance';
  const short=a=>a?a.slice(0,6)+'…'+a.slice(-4):'';
  const mi={};
+ const pending={};   // proposalId -> {kind, fields}  (remembered so Publish knows the artifact)
+ function post(url,body){ return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+   .then(function(r){ return r.json().catch(function(){return {};}).then(function(b){ return {ok:r.ok,status:r.status,b:b}; }); }); }
+ function val(id){ return document.getElementById(id).value.trim(); }
+
+ async function doNormalize(){
+   const body={metric:val('nm'),value:parseFloat(val('nv')),unit:val('nu')};
+   const res=await post(MF+'/bridges/normalize',body);
+   const m=document.getElementById('nmsg');
+   if(res.ok){ const d=res.b.data||res.b; m.innerHTML='<span class="ok">'+body.value+' '+body.unit+' → '+d.normalized+' '+(d.governedUnit||'')+'</span>'; }
+   else { const info=res.b.message||res.b; const e=(info&&info.escalation)||{};
+     m.innerHTML='<span class="chip badge-p">⚠ conflict</span> → auto-proposed to DAO #'+e.proposalId+' (factor '+((e.bridge||{}).factor)+')';
+     if(e.proposalId!=null&&e.bridge) pending[e.proposalId]={kind:'bridge',fields:{metric:e.bridge.metric,fromUnit:e.bridge.fromUnit,toUnit:e.bridge.toUnit,factor:e.bridge.factor}}; }
+   load();
+ }
+ async function proposeBridge(){
+   const fields={metric:val('bm'),fromUnit:val('bf'),toUnit:val('bt'),factor:parseFloat(val('bx'))};
+   const res=await post(MF+'/bridges/propose',fields);
+   const id=(res.b.data||res.b).proposalId;
+   document.getElementById('bmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+(res.b.error||res.status)+'</span>');
+   if(res.ok&&id!=null) pending[id]={kind:'bridge',fields:fields};
+   load();
+ }
+ async function proposePolicy(){
+   const fields={code:val('pc'),name:'Policy '+val('pc'),medicationCode:val('pmed'),clinicalCondition:val('pcond'),comparisonOperator:val('pop'),threshold:parseFloat(val('pth')),deltaMax:7776000};
+   const res=await post(MF+'/policies/propose',fields);
+   const id=(res.b.data||res.b).proposalId;
+   document.getElementById('pmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+((res.b.errors&&JSON.stringify(res.b.errors))||res.b.error||res.status)+'</span>');
+   if(res.ok&&id!=null) pending[id]={kind:'policy',fields:fields};
+   load();
+ }
+ async function doAlign(){
+   const body={system:val('ts'),code:val('tc'),term:val('tc')};
+   const res=await post(MF+'/terminology/align',body);
+   const m=document.getElementById('tmsg');
+   if(res.ok){ const d=res.b.data||res.b; m.innerHTML='<span class="ok">'+body.system+':'+body.code+' → '+d.alignsTo+'</span>'; }
+   else { const info=res.b.message||res.b; const e=(info&&info.escalation)||{};
+     m.innerHTML='<span class="chip badge-p">⚠ conflict</span> → auto-proposed to DAO #'+e.proposalId+' ('+(((e.bridge||{}).alignsTo)||'needs expert')+')';
+     if(e.proposalId!=null&&e.bridge) pending[e.proposalId]={kind:'terminology',fields:{system:e.bridge.system,code:e.bridge.code,term:e.bridge.term,alignsTo:e.bridge.alignsTo}}; }
+   load();
+ }
+ async function proposeAlignment(){
+   const fields={system:val('ts'),code:val('tc'),term:val('tc'),alignsTo:val('ta')};
+   const res=await post(MF+'/terminology/propose',fields);
+   const id=(res.b.data||res.b).proposalId;
+   document.getElementById('tmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+(res.b.error||res.status)+'</span>');
+   if(res.ok&&id!=null) pending[id]={kind:'terminology',fields:fields};
+   load();
+ }
+ async function publish(id){
+   const p=pending[id];
+   if(!p){ alert('No local fields for #'+id+' — propose it from this page first.'); return; }
+   const url=p.kind==='policy'?(MF+'/policies'):(p.kind==='terminology'?(MF+'/terminology'):(MF+'/bridges'));
+   const res=await post(url,p.fields);
+   if(!res.ok){ const b=res.b.message||res.b; alert('Publish failed: '+((b&&b.error)||res.b.error||res.status)); }
+   else alert('Published to DKG ✓ (UAL '+((res.b.data||res.b).UAL||'')+')');
+   load();
+ }
+ async function vote(id,member){
+   const res=await post('/governance/vote',{id:id,member:member});
+   if(!res.ok) alert('Vote failed: '+(res.b.error||('HTTP '+res.status)));
+   load();
+ }
+
  async function load(){
    const [p,l]=await Promise.all([
      fetch('/governance/proposals').then(r=>r.json()),
@@ -366,10 +484,14 @@ async function main() {
    document.getElementById('props').innerHTML=(p.proposals||[]).map(x=>{
      const st=x.approved?'<span class="chip badge-a">✓ approved</span>':'<span class="chip badge-p">voting</span>';
      const item=x.label?x.label:'<span class="mono">'+x.policyHash.slice(0,14)+'…</span>'+(x.kind?' <span class="text-muted">('+x.kind+')</span>':'');
-     const votecell=x.approved?'<span class="no">—</span>':Array.from({length:nMembers},(_,i)=>
+     let action;
+     if(x.approved) action = pending[x.id]
+       ? '<button class="btn btn-sm btn-success py-0 px-1" onclick="publish('+x.id+')">Publish → DKG</button>'
+       : '<span class="no">—</span>';
+     else action = Array.from({length:nMembers},(_,i)=>
        '<button class="btn btn-sm btn-outline-warning me-1 py-0 px-1" onclick="vote('+x.id+','+i+')">M'+i+'</button>').join('');
      return '<tr><td>'+x.id+'</td><td>'+item+'</td><td>'+x.voteCount+'/'+p.threshold+'</td><td>'+st+
-       '</td><td>'+votecell+'</td><td class="mono">'+(mi[x.proposer.toLowerCase()]||short(x.proposer))+'</td><td class="mono">'+x.policyHash.slice(0,10)+'…</td></tr>';
+       '</td><td>'+action+'</td><td class="mono">'+(mi[x.proposer.toLowerCase()]||short(x.proposer))+'</td><td class="mono">'+x.policyHash.slice(0,10)+'…</td></tr>';
    }).join('')||'<tr><td colspan="7" class="text-muted text-center py-3">No proposals yet</td></tr>';
    document.getElementById('log').innerHTML=(l.events||[]).slice().reverse().map(e=>{
      const who=e.voter?(mi[e.voter.toLowerCase()]||short(e.voter)):(e.actor?(mi[e.actor.toLowerCase()]||short(e.actor)):'');
@@ -377,12 +499,6 @@ async function main() {
      return '<tr><td>'+e.block+'</td><td class="ev-'+e.type+'">'+e.type+'</td><td>#'+e.id+label+
        '</td><td class="mono">'+who+'</td><td>'+(e.voteCount??'')+'</td></tr>';
    }).join('')||'<tr><td colspan="5" class="text-muted text-center py-3">No governance activity yet</td></tr>';
- }
- async function vote(id,member){
-   const r=await fetch('/governance/vote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,member})});
-   const b=await r.json().catch(()=>({}));
-   if(!r.ok) alert('Vote failed: '+(b.error||('HTTP '+r.status)));
-   load();
  }
  load(); setInterval(load,5000);
 </script></body></html>`);
