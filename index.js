@@ -367,6 +367,13 @@ async function main() {
    </div>
    <div class="col-md-4">
      <div class="mono mb-1">③ Propose policy → DAO</div>
+     <select class="form-select form-select-sm mb-1" onchange="if(this.value){presetPolicy(this.value);this.selectedIndex=0;}">
+       <option value="">— quick preset —</option>
+       <option value="egfr">Metformin — block if eGFR &lt; 30</option>
+       <option value="mdose">Metformin — block if dose &gt; 20</option>
+       <option value="pdose">Penicillin — block if dose &gt; 10</option>
+       <option value="adose">Amoxicillin — block if dose &gt; 16</option>
+     </select>
      <input id="pc" class="form-control form-control-sm mb-1" value="pol:metformin-egfr" placeholder="code (pol:...)">
      <div class="d-flex gap-1 mb-1">
        <input id="pmed" class="form-control form-control-sm" value="metformin" placeholder="medication">
@@ -431,6 +438,12 @@ async function main() {
    document.getElementById('bmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+(res.b.error||res.status)+'</span>');
    if(res.ok&&id!=null) pending[id]={kind:'bridge',fields:fields};
    load();
+ }
+ function presetPolicy(k){
+   const P={egfr:['pol:metformin-egfr','metformin','eGFR','>=','30'],mdose:['pol:metformin-dose','metformin','dosage','<=','20'],pdose:['pol:penicillin-dose','penicillin','dosage','<=','10'],adose:['pol:amoxicillin-dose','amoxicillin','dosage','<=','16']}[k];
+   if(!P) return;
+   const set=(id,v)=>{const e=document.getElementById(id);if(e)e.value=v;};
+   set('pc',P[0]);set('pmed',P[1]);set('pcond',P[2]);set('pop',P[3]);set('pth',P[4]);
  }
  async function proposePolicy(){
    const fields={code:val('pc'),name:'Policy '+val('pc'),medicationCode:val('pmed'),clinicalCondition:val('pcond'),comparisonOperator:val('pop'),threshold:parseFloat(val('pth')),deltaMax:7776000};
