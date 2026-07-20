@@ -356,6 +356,11 @@ async function main() {
    </div>
    <div class="col-md-4">
      <div class="mono mb-1">② Propose bridge → DAO</div>
+     <select class="form-select form-select-sm mb-1" onchange="if(this.value){presetBridge(this.value);this.selectedIndex=0;}">
+       <option value="">— quick preset —</option>
+       <option value="egfr-canonical">eGFR — canonical scale (identity ×1)</option>
+       <option value="egfr-cg">eGFR — Cockcroft-Gault mL/min → CKD-EPI (×0.91)</option>
+     </select>
      <input id="bm" class="form-control form-control-sm mb-1" value="eGFR" placeholder="metric">
      <div class="d-flex gap-1 mb-1">
        <input id="bf" class="form-control form-control-sm" value="mL/min" placeholder="from">
@@ -439,6 +444,15 @@ async function main() {
    document.getElementById('bmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+(res.b.error||res.status)+'</span>');
    if(res.ok&&id!=null) pending[id]={kind:'bridge',fields:fields};
    load();
+ }
+ function presetBridge(k){
+   const B={
+     'egfr-canonical':['eGFR','mL/min/1.73m²','mL/min/1.73m²','1'],
+     'egfr-cg':['eGFR','mL/min','mL/min/1.73m²','0.91'],
+   }[k];
+   if(!B) return;
+   const set=(id,v)=>{const e=document.getElementById(id);if(e)e.value=v;};
+   set('bm',B[0]);set('bf',B[1]);set('bt',B[2]);set('bx',B[3]);
  }
  function presetPolicy(k){
    // Identical fields to the Governance UI presets so propose (here) and publish (there)
