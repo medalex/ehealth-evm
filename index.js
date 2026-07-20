@@ -368,11 +368,12 @@ async function main() {
    <div class="col-md-4">
      <div class="mono mb-1">③ Propose policy → DAO</div>
      <select class="form-select form-select-sm mb-1" onchange="if(this.value){presetPolicy(this.value);this.selectedIndex=0;}">
-       <option value="">— quick preset —</option>
-       <option value="egfr">Metformin — block if eGFR &lt; 30</option>
-       <option value="mdose">Metformin — block if dose &gt; 20</option>
-       <option value="pdose">Penicillin — block if dose &gt; 10</option>
-       <option value="adose">Amoxicillin — block if dose &gt; 16</option>
+       <option value="">— quick preset (same as Governance UI) —</option>
+       <option value="metformin-egfr">Metformin — block if eGFR &lt; 30</option>
+       <option value="metformin-adult-dose">Metformin — block if adult dose &gt; 2000 mg</option>
+       <option value="metformin-child-dose">Metformin — block if child dose &gt; 500 mg</option>
+       <option value="penicillin-adult-dose">Penicillin — block if adult dose &gt; 500 mg</option>
+       <option value="penicillin-child-dose">Penicillin — block if child dose &gt; 250 mg</option>
      </select>
      <input id="pc" class="form-control form-control-sm mb-1" value="pol:metformin-egfr" placeholder="code (pol:...)">
      <div class="d-flex gap-1 mb-1">
@@ -440,7 +441,15 @@ async function main() {
    load();
  }
  function presetPolicy(k){
-   const P={egfr:['pol:metformin-egfr','metformin','eGFR','>=','30'],mdose:['pol:metformin-dose','metformin','dosage','<=','20'],pdose:['pol:penicillin-dose','penicillin','dosage','<=','10'],adose:['pol:amoxicillin-dose','amoxicillin','dosage','<=','16']}[k];
+   // Identical fields to the Governance UI presets so propose (here) and publish (there)
+   // hash to the same commitment.
+   const P={
+     'metformin-egfr':['pol:metformin-egfr','metformin','eGFR','>=','30'],
+     'metformin-adult-dose':['pol:metformin-adult-dose','metformin','dosage','<=','2000'],
+     'metformin-child-dose':['pol:metformin-child-dose','metformin','pediatric dosage','<=','500'],
+     'penicillin-adult-dose':['pol:penicillin-adult-dose','penicillin','dosage','<=','500'],
+     'penicillin-child-dose':['pol:penicillin-child-dose','penicillin','pediatric dosage','<=','250'],
+   }[k];
    if(!P) return;
    const set=(id,v)=>{const e=document.getElementById(id);if(e)e.value=v;};
    set('pc',P[0]);set('pmed',P[1]);set('pcond',P[2]);set('pop',P[3]);set('pth',P[4]);
