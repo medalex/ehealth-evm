@@ -170,8 +170,8 @@ async function main() {
       const tx = await governance.connect(memberWallets[i]).propose(h);
       const receipt = await tx.wait();
       const id = Number(await governance.proposalCount()) - 1;
-      if (req.body?.label || req.body?.kind) {
-        proposalMeta.set(h, { label: req.body.label ?? null, kind: req.body.kind ?? null });
+      if (req.body?.label || req.body?.kind || req.body?.fields) {
+        proposalMeta.set(h, { label: req.body.label ?? null, kind: req.body.kind ?? null, fields: req.body.fields ?? null });
       }
       res.json({ proposalId: id, policyHash: h, member: memberAddrs[i], txHash: receipt.hash });
     } catch (e) { res.status(400).json({ error: e.message }); }
@@ -202,7 +202,7 @@ async function main() {
         proposals.push({
           id: i, policyHash: p.policyHash, voteCount: Number(p.voteCount),
           approved: p.approved, proposer: p.proposer,
-          label: meta.label ?? null, kind: meta.kind ?? null,
+          label: meta.label ?? null, kind: meta.kind ?? null, fields: meta.fields ?? null,
         });
       }
       res.json({ count: n, threshold: Number(await governance.threshold()), quorumPercent: DAO_PERCENT, members: memberAddrs, proposals });
@@ -517,6 +517,9 @@ async function main() {
    document.getElementById('cfg').textContent=
      '· '+(p.members||[]).length+' members · quorum '+p.quorumPercent+'% ('+p.threshold+' votes)';
    const nMembers=(p.members||[]).length;
+   // Backfill the field cache from server-stored proposal fields, so Publish works for
+   // approved proposals not proposed in this session (auto-escalated, or after a refresh).
+   (p.proposals||[]).forEach(x=>{ if(x.fields && !pending[x.id]) pending[x.id]={kind:x.kind||'bridge',fields:x.fields}; });
    document.getElementById('props').innerHTML=(p.proposals||[]).map(x=>{
      const st=x.approved?'<span class="chip badge-a">✓ approved</span>':'<span class="chip badge-p">voting</span>';
      const item=x.label?x.label:'<span class="mono">'+x.policyHash.slice(0,14)+'…</span>'+(x.kind?' <span class="text-muted">('+x.kind+')</span>':'');
