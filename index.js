@@ -388,7 +388,12 @@ async function main() {
      <div class="d-flex gap-1 mb-1">
        <input id="pop" class="form-control form-control-sm" value=">=" placeholder="op" style="max-width:64px">
        <input id="pth" class="form-control form-control-sm" value="30" placeholder="threshold">
-       <input id="pdelta" class="form-control form-control-sm" value="7776000" placeholder="validFor s" title="deltaMax — prescription validity window (seconds); becomes the ZKP validFor. Try 60 to demo expiry.">
+     </div>
+     <div class="mono mb-1" style="opacity:.75;font-size:.72rem">⏱ Rx validity window · validFor (seconds) → ZKP freshness check</div>
+     <div class="d-flex gap-1 mb-1">
+       <input id="pdelta" class="form-control form-control-sm" value="7776000" placeholder="seconds" title="deltaMax — prescription validity window in seconds; becomes the ZKP validFor. The pharmacy rejects the proof once now > issuanceTime + validFor.">
+       <button type="button" class="btn btn-sm btn-outline-warning" style="white-space:nowrap" onclick="document.getElementById('pdelta').value='60'">60 s (demo)</button>
+       <button type="button" class="btn btn-sm btn-outline-secondary" style="white-space:nowrap" onclick="document.getElementById('pdelta').value='7776000'">90 d</button>
      </div>
      <button class="btn btn-sm btn-warning w-100" onclick="proposePolicy()">Propose policy</button>
      <div id="pmsg" class="small mt-1"></div>
