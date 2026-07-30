@@ -388,6 +388,7 @@ async function main() {
      <div class="d-flex gap-1 mb-1">
        <input id="pop" class="form-control form-control-sm" value=">=" placeholder="op" style="max-width:64px">
        <input id="pth" class="form-control form-control-sm" value="30" placeholder="threshold">
+       <input id="pdelta" class="form-control form-control-sm" value="7776000" placeholder="validFor s" title="deltaMax — prescription validity window (seconds); becomes the ZKP validFor. Try 60 to demo expiry.">
      </div>
      <button class="btn btn-sm btn-warning w-100" onclick="proposePolicy()">Propose policy</button>
      <div id="pmsg" class="small mt-1"></div>
@@ -469,7 +470,7 @@ async function main() {
    set('pc',P[0]);set('pmed',P[1]);set('pcond',P[2]);set('pop',P[3]);set('pth',P[4]);
  }
  async function proposePolicy(){
-   const fields={code:val('pc'),name:'Policy '+val('pc'),medicationCode:val('pmed'),clinicalCondition:val('pcond'),comparisonOperator:val('pop'),threshold:parseFloat(val('pth')),deltaMax:7776000};
+   const fields={code:val('pc'),name:'Policy '+val('pc'),medicationCode:val('pmed'),clinicalCondition:val('pcond'),comparisonOperator:val('pop'),threshold:parseFloat(val('pth')),deltaMax:parseInt(val('pdelta'))||7776000};
    const res=await post(MF+'/policies/propose',fields);
    const id=(res.b.data||res.b).proposalId;
    document.getElementById('pmsg').innerHTML=res.ok?('<span class="ok">proposed #'+id+'</span>'):('<span class="no">err: '+((res.b.errors&&JSON.stringify(res.b.errors))||res.b.error||res.status)+'</span>');
