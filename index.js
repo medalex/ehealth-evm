@@ -163,12 +163,28 @@ async function main() {
   });
 
   // A DAO member proposes a policy for approval. Body: policy fields + { member: idx }.
+  // Sends a state-changing tx resilient to nonce drift. Account 0 signs both DAO governance
+  // txs (memberWallets[0]) and DecisionRegistry writes (wallet) via SEPARATE NonceManagers on
+  // the same account, so their cached nonces can diverge ("nonce too low/incorrect"). reset()
+  // refetches the pending nonce from the node; retry once on a nonce error.
+  async function sendTx(manager, buildTx) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        manager.reset();
+        const tx = await buildTx();
+        return await tx.wait();
+      } catch (e) {
+        if (attempt === 0 && /nonce/i.test(e.message || '')) continue;
+        throw e;
+      }
+    }
+  }
+
   app.post('/governance/propose', async (req, res) => {
     try {
       const i = memberIdx(req.body?.member);
       const h = req.body?.hash || policyHash(req.body || {});
-      const tx = await governance.connect(memberWallets[i]).propose(h);
-      const receipt = await tx.wait();
+      const receipt = await sendTx(memberWallets[i], () => governance.connect(memberWallets[i]).propose(h));
       const id = Number(await governance.proposalCount()) - 1;
       if (req.body?.label || req.body?.kind || req.body?.fields) {
         proposalMeta.set(h, { label: req.body.label ?? null, kind: req.body.kind ?? null, fields: req.body.fields ?? null });
@@ -184,8 +200,7 @@ async function main() {
       const i = memberIdx(req.body?.member);
       const id = Number(req.body?.id);
       if (!Number.isInteger(id)) return res.status(400).json({ error: 'id is required' });
-      const tx = await governance.connect(memberWallets[i]).vote(id);
-      const receipt = await tx.wait();
+      const receipt = await sendTx(memberWallets[i], () => governance.connect(memberWallets[i]).vote(id));
       const p = await governance.proposals(id);
       res.json({ proposalId: id, voter: memberAddrs[i], voteCount: Number(p.voteCount), approved: p.approved, policyHash: p.policyHash, txHash: receipt.hash });
     } catch (e) { res.status(400).json({ error: e.message }); }
@@ -260,8 +275,7 @@ async function main() {
       if (await registry.isRecorded(h)) {
         return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
       }
-      const tx = await registry.record(h, outcome);
-      const receipt = await tx.wait();
+      const receipt = await sendTx(wallet, () => registry.record(h, outcome));
       res.json({
         verified: true,
         outcome,
@@ -285,8 +299,7 @@ async function main() {
       if (await registry.isRecorded(h)) {
         return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
       }
-      const tx = await registry.record(h, !!outcome);
-      const receipt = await tx.wait();
+      const receipt = await sendTx(wallet, () => registry.record(h, !!outcome));
       res.json({ recorded: true, stmtHash: h, outcome: !!outcome, txHash: receipt.hash, blockNumber: receipt.blockNumber });
     } catch (e) {
       res.status(400).json({ error: e.message });
