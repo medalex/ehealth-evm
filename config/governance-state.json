@@ -1,0 +1,33 @@
+{
+  "_comment": [
+    "Committed governance state the verifier pins proofs to. In the deployed system every",
+    "field below is DKG-derived: MFSSIA builds the registry/closure/patient trees and the",
+    "DAO approves the policy parameters, and the current values are published to this node",
+    "(POST /governance/vector/propose + /activate for CLASS A, POST /admin/roots for the",
+    "CLASS B root sets). This file is only the bootstrap seed so a standalone node and",
+    "`npm test` have a coherent state to start from — it is NOT a source of authority.",
+    "The seed values correspond to test/fixtures/sample-proof.json (the demo trees).",
+    "Regenerate together with the fixture whenever the demo governance state changes."
+  ],
+
+  "governanceVector": {
+    "validCredentialRoot": "21485171837328055403407624671631508450311375864354130847715390548347541987412",
+    "policyDrugIds": ["105", "103", "107"],
+    "maxDosages": ["65535", "65535", "65535"],
+    "contraindicationRoot": "17309565856368399577345246685191271813048791192676913039566142776598475919849",
+    "labThreshold": ["0", "0"],
+    "labRequiredOp": ["0", "0"],
+    "labAppliesToDrug": ["0", "0"],
+    "labMetricIdPub": ["0", "0"]
+  },
+
+  "patientRecordRoots": [
+    "11286972368698509976183087595462810875513684078608517520839298933882497716792"
+  ],
+
+  "labRecordRoots": [
+    "11286972368698509976183087595462810875513684078608517520839298933882497716792"
+  ],
+
+  "approvedValidFor": ["60", "604800", "7776000"]
+}

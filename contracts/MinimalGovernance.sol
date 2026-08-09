@@ -33,9 +33,18 @@ contract MinimalGovernance {
     // ---- stored result services read ----
     mapping(bytes32 => bool) public isApproved;
 
+    // ---- committed governance vector (CLASS A public inputs) ----
+    // The verifier pins every proof's governance-constant public inputs to this commitment.
+    // Groth16 proves "the circuit was satisfied FOR THESE public inputs" — it says nothing
+    // about the inputs being the governed ones, so without this a prover could supply its
+    // own registry root and policy parameters and still produce a valid proof.
+    uint256 public constant GOV_VECTOR_LEN = 16;
+    bytes32 public governanceVectorHash;
+
     event Proposed(uint256 indexed id, bytes32 indexed policyHash, address indexed proposer);
     event Voted(uint256 indexed id, address indexed voter, uint256 voteCount);
     event Approved(uint256 indexed id, bytes32 indexed policyHash);
+    event GovernanceVectorUpdated(bytes32 indexed hash);
 
     modifier onlyMember() {
         require(isMember[msg.sender], "not a DAO member");
@@ -93,5 +102,31 @@ contract MinimalGovernance {
 
     function proposalCount() external view returns (uint256) {
         return proposals.length;
+    }
+
+    // ---- governance vector ----
+
+    /**
+     * @notice Canonical commitment to the governance-constant public inputs, in circuit
+     *         public-signal index order:
+     *         [4] validCredentialRoot, [7..9] policyDrugIds, [10..12] maxDosages,
+     *         [13] contraindicationRoot, [15..16] labThreshold, [17..18] labRequiredOp,
+     *         [19..20] labAppliesToDrug, [21..22] labMetricIdPub.
+     */
+    function hashGovernanceVector(uint256[GOV_VECTOR_LEN] calldata v) public pure returns (bytes32) {
+        return keccak256(abi.encode(v));
+    }
+
+    /**
+     * @notice Activate a governance vector. Deliberately NOT owner-only: the vector must
+     *         first clear the same k-of-n proposal/vote path as any other governance
+     *         commitment, so this only publishes what the DAO has already approved.
+     */
+    function setGovernanceVector(uint256[GOV_VECTOR_LEN] calldata v) external onlyMember {
+        bytes32 h = hashGovernanceVector(v);
+        require(isApproved[h], "governance vector not DAO-approved");
+        require(h != governanceVectorHash, "already active");
+        governanceVectorHash = h;
+        emit GovernanceVectorUpdated(h);
     }
 }
