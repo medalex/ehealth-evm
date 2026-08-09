@@ -3,14 +3,27 @@
 //   2. an immutable DecisionRegistry contract (append-only decision log + replay guard),
 // behind a thin HTTP API so the pharmacy can verify+record decisions on-chain.
 //
-//   POST /verify-and-record { proof, publicSignals } → on-chain verifyProof; if valid,
-//                                                       records (stmtHash, outcome). 409 = replay.
-//   POST /record            { stmtHash, outcome }     → records a decision directly
+//   POST /verify-and-record { proof, publicSignals } → on-chain verifyProof, then the
+//                                                       public-input checks below; if all
+//                                                       pass, records (stmtHash, outcome).
+//                                                       409 = replay, 400 = check failed.
+//   POST /record            { stmtHash, outcome, reason }  → administrative record (admin-gated)
+//   POST /governance/vector { vector[16] }             → publish the CLASS A commitment (DAO)
+//   POST /admin/roots       { patientRecordRoots, labRecordRoots }  → publish CLASS B sets
 //   GET  /decision/:hash                               → { recorded: bool }
 //   GET  /address                                      → { registry, verifier, chainId }
 //   GET  /health
 //
-// Public-signal layout (nPublic = 20): index 0 = outcome, index 1 = stmtHash.
+// A Groth16 pairing check proves only "the circuit was satisfied FOR THESE public inputs";
+// it says nothing about those inputs being the governed ones. Since the prover supplies the
+// roots, accepting a proof on the pairing alone would accept a self-built credential
+// registry, an allergy-free patient tree and a passing lab tree. Every public signal is
+// therefore pinned before anything is recorded, in three classes:
+//   A  governance constants  — exact match against the DAO-committed governance vector
+//   B  per-patient roots     — membership in the current DKG-published root sets
+//   C  per-prescription      — issuanceTime within a bounded window of the chain clock,
+//                              validFor among the governance-approved windows
+// Public-signal layout (nPublic = 23): index 0 = outcome, index 1 = stmtHash.
 // stmtHash is a BN254 field element (decimal string); it maps to a bytes32 leaf on-chain.
 
 const fs = require('fs');
@@ -27,8 +40,45 @@ const CHAIN_ID = Number(process.env.CHAIN_ID || 31338); // distinct from the DKG
 // Deterministic dev mnemonic (local-only chain) — gives a stable deployer + addresses.
 const MNEMONIC = process.env.MNEMONIC || 'test test test test test test test test test test test junk';
 
+// Public-signal layout of the circuit (nPublic = 23), in declaration order.
 const IDX_OUTCOME = 0;
 const IDX_STMT_HASH = 1;
+// issuanceTime (2) and validFor (3) are read only by AcceptanceGate.
+const IDX_PATIENT_RECORD_ROOT = 5;
+const IDX_LAB_RECORD_ROOT = 14;
+const N_PUBLIC = 23;
+
+// CLASS A — governance constants, pinned by exact match against the DAO-committed vector:
+// validCredentialRoot, policyDrugIds[3], maxDosages[3], contraindicationRoot,
+// labThreshold[2], labRequiredOp[2], labAppliesToDrug[2], labMetricIdPub[2].
+const GOV_VECTOR_IDX = [4, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22];
+
+// Governance state seed (see config/governance-state.json — DKG-derived in production).
+const GOV_STATE_PATH = process.env.GOVERNANCE_STATE
+  || path.join(__dirname, 'config', 'governance-state.json');
+// Enforcement of the public-input checks. On by default: a proof that is not pinned to the
+// committed governance state is exactly the attack these checks exist to stop.
+const GOVERNANCE_ENFORCE = String(process.env.GOVERNANCE_ENFORCE ?? 'true') !== 'false';
+// Shared secret for the state-publication and administrative-record endpoints.
+// Unset (the default) disables those endpoints entirely.
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+
+// CLASS A and CLASS C are enforced on-chain by AcceptanceGate — the issuance window and the
+// approved validity set live there, deliberately not mirrored here.
+
+// The governance vector in circuit index order, from the config layout.
+function govVectorFromConfig(g) {
+  return [
+    g.validCredentialRoot,
+    ...g.policyDrugIds,
+    ...g.maxDosages,
+    g.contraindicationRoot,
+    ...g.labThreshold,
+    ...g.labRequiredOp,
+    ...g.labAppliesToDrug,
+    ...g.labMetricIdPub,
+  ].map((v) => BigInt(v));
+}
 
 // Compiles DecisionRegistry.sol + Verifier.sol together and returns each artifact.
 function compileContracts() {
@@ -39,6 +89,7 @@ function compileContracts() {
       'DecisionRegistry.sol': { content: read('DecisionRegistry.sol') },
       'Verifier.sol': { content: read('Verifier.sol') },
       'MinimalGovernance.sol': { content: read('MinimalGovernance.sol') },
+      'AcceptanceGate.sol': { content: read('AcceptanceGate.sol') },
     },
     settings: {
       optimizer: { enabled: true, runs: 200 },
@@ -59,6 +110,7 @@ function compileContracts() {
     registry: pick('DecisionRegistry.sol', 'DecisionRegistry'),
     verifier: pick('Verifier.sol', 'Groth16Verifier'),
     governance: pick('MinimalGovernance.sol', 'MinimalGovernance'),
+    gate: pick('AcceptanceGate.sol', 'AcceptanceGate'),
   };
 }
 
@@ -82,16 +134,16 @@ async function main() {
   console.log(`[evm] EVM node listening on :${RPC_PORT} (chainId ${CHAIN_ID})`);
 
   // 2. Deploy the verifier + registry contracts.
-  const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`);
+  // cacheTimeout: -1 disables ethers' result cache. With the default 250 ms, "latest" can
+  // still resolve to the previous block right after a tx is mined, so /decisions could omit
+  // a decision that was already recorded — an audit log must never read stale.
+  const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`, undefined, { cacheTimeout: -1 });
   // NonceManager tracks the nonce locally so sequential deploys/txs don't collide when
   // ganache's pending-nonce lags behind (which otherwise lands both contracts on one address).
   const wallet = new ethers.NonceManager(ethers.Wallet.fromPhrase(MNEMONIC).connect(provider));
   const verifier = await deploy(artifacts.verifier, wallet);
-  const registry = await deploy(artifacts.registry, wallet);
   const verifierAddr = await verifier.getAddress();
-  const registryAddr = await registry.getAddress();
   console.log(`[evm] Groth16Verifier deployed at ${verifierAddr}`);
-  console.log(`[evm] DecisionRegistry deployed at ${registryAddr}`);
 
   // Minimal governance DAO (k-of-n) over clinical policies (theory T).
   // Members are the first DAO_MEMBERS accounts of the dev mnemonic; DAO_THRESHOLD votes approve.
@@ -102,15 +154,33 @@ async function main() {
   const DAO_THRESHOLD = process.env.DAO_THRESHOLD
     ? Number(process.env.DAO_THRESHOLD)
     : Math.max(1, Math.ceil((DAO_MEMBERS * DAO_PERCENT) / 100));
+  // Plain signers, not NonceManagers: every send below pins an explicit nonce read from the
+  // MINED count (see sendFrom). Account 0 is both the deployer and a DAO member, so a
+  // locally cached nonce inevitably diverges from the chain — and ganache's *pending* count
+  // lags right after a tx is mined, which is why NonceManager.reset() could not recover.
   const memberWallets = Array.from({ length: DAO_MEMBERS }, (_, i) =>
-    new ethers.NonceManager(
-      ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, `m/44'/60'/0'/0/${i}`).connect(provider),
-    ),
-  );
+    ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, `m/44'/60'/0'/0/${i}`).connect(provider));
   const memberAddrs = await Promise.all(memberWallets.map((w) => w.getAddress()));
   const governance = await deploy(artifacts.governance, wallet, [memberAddrs, DAO_THRESHOLD]);
   const governanceAddr = await governance.getAddress();
   console.log(`[evm] MinimalGovernance deployed at ${governanceAddr} (${DAO_THRESHOLD}-of-${DAO_MEMBERS}, quorum ${DAO_PERCENT}%)`);
+
+  // The registry accepts writes only from the gate, and the gate needs the registry: a
+  // circular dependency. Resolved without a post-deploy setter by predicting the gate's
+  // CREATE address, so BOTH pointers stay immutable and nobody can re-point them later.
+  const deployerAddr = await wallet.getAddress();
+  const registryNonce = await provider.getTransactionCount(deployerAddr, 'latest');
+  const predictedGate = ethers.getCreateAddress({ from: deployerAddr, nonce: registryNonce + 1 });
+
+  const registry = await deploy(artifacts.registry, wallet, [predictedGate, governanceAddr]);
+  const registryAddr = await registry.getAddress();
+  const gate = await deploy(artifacts.gate, wallet, [verifierAddr, governanceAddr, registryAddr]);
+  const gateAddr = await gate.getAddress();
+  if (gateAddr.toLowerCase() !== predictedGate.toLowerCase()) {
+    throw new Error(`gate address prediction failed: expected ${predictedGate}, got ${gateAddr}`);
+  }
+  console.log(`[evm] DecisionRegistry deployed at ${registryAddr} (writable only by the gate)`);
+  console.log(`[evm] AcceptanceGate deployed at ${gateAddr}`);
 
   // Canonical policy commitment (single source of truth; mfssia posts the same fields).
   const policyHash = (p) =>
@@ -118,10 +188,136 @@ async function main() {
 
   const toBytes32 = (dec) => ethers.toBeHex(BigInt(dec), 32);
 
-  // On-chain Groth16 verification of (proof, publicSignals) via the verifier contract.
+  // ── Committed governance state (what proofs are pinned to) ──────────────────
+  const govState = fs.existsSync(GOV_STATE_PATH)
+    ? JSON.parse(fs.readFileSync(GOV_STATE_PATH, 'utf8'))
+    : {};
+
+  const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+  const hashGovVector = (v) =>
+    ethers.keccak256(abiCoder.encode(['uint256[16]'], [v.map((x) => BigInt(x))]));
+
+  // CLASS B — per-patient roots. Exact equality is impossible (every patient has different
+  // roots and the patient identity is private), so these are checked by membership in the
+  // set of roots currently committed in the DKG. O(1) lookup, keyed by the canonical
+  // decimal form of the field element. Published by MFSSIA via POST /admin/roots; the
+  // config file is only the bootstrap seed.
+  const fieldKey = (v) => BigInt(v).toString();
+  const patientRecordRoots = new Set((govState.patientRecordRoots ?? []).map(fieldKey));
+  const labRecordRoots = new Set((govState.labRecordRoots ?? []).map(fieldKey));
+
+  // Submits gate transactions and pays their gas. It holds NO authority: the gate accepts a
+  // call from anyone and enforces the checks itself, and the registry accepts writes only
+  // from the gate. Kept off the DAO/deployer accounts purely to avoid nonce contention.
+  if (DAO_MEMBERS > 9) throw new Error('DAO_MEMBERS must be <= 9: account 9 is reserved for the relayer');
+  const relayer = ethers.HDNodeWallet.fromPhrase(MNEMONIC, undefined, "m/44'/60'/0'/0/9").connect(provider);
+
+  // Single write path for every state-changing call. The nonce is taken from the MINED
+  // transaction count and passed explicitly, so nothing is cached between calls and an
+  // account shared by several roles stays consistent. Retries only on a nonce race.
+  async function sendFrom(signer, build) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const nonce = await provider.getTransactionCount(await signer.getAddress(), 'latest');
+        return await (await build(signer, { nonce })).wait();
+      } catch (e) {
+        if (attempt >= 3 || !/nonce/i.test(e.message || '')) throw e;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+
+  const daoSend = (i, build) => sendFrom(memberWallets[i], build);
+
+  // Push a governance vector through the DAO: propose → k votes → activate. The same
+  // k-of-n path as any other governance commitment; there is no owner-only setter.
+  async function approveAndActivateGovVector(vector) {
+    const h = hashGovVector(vector);
+    if ((await governance.governanceVectorHash()) === h) return h;
+    if (!(await governance.isApproved(h))) {
+      await daoSend(0, (s, o) => governance.connect(s).propose(h, o));
+      const id = Number(await governance.proposalCount()) - 1;
+      proposalMeta.set(h, { label: 'Governance vector (public inputs)', kind: 'governance-vector', fields: null });
+      for (let i = 0; i < DAO_THRESHOLD; i++) {
+        await daoSend(i, (s, o) => governance.connect(s).vote(id, o));
+      }
+    }
+    await daoSend(0, (s, o) => governance.connect(s).setGovernanceVector(vector, o));
+    return h;
+  }
+
+  // Same k-of-n path for the CLASS C approved validity windows.
+  async function approveAndActivateValidFor(durations) {
+    const values = durations.map((d) => BigInt(d));
+    const h = ethers.keccak256(abiCoder.encode(['uint256[]'], [values]));
+    if (!(await governance.isApproved(h))) {
+      await daoSend(0, (s, o) => governance.connect(s).propose(h, o));
+      const id = Number(await governance.proposalCount()) - 1;
+      proposalMeta.set(h, { label: 'Approved prescription validity windows', kind: 'validfor-set', fields: null });
+      for (let i = 0; i < DAO_THRESHOLD; i++) {
+        await daoSend(i, (s, o) => governance.connect(s).vote(id, o));
+      }
+    }
+    await daoSend(0, (s, o) => governance.connect(s).setApprovedValidFor(values, o));
+    return h;
+  }
+
+  // CLASS B only. CLASS A and CLASS C are enforced on-chain by AcceptanceGate and are
+  // deliberately NOT mirrored here: two copies of the same rule drift apart silently, and a
+  // node-side copy would make the operator a trusted party.
+  //
+  // CLASS B stays off-chain because an on-chain root set costs a storage slot per patient and
+  // publishes the patient count. This is the one check a dishonest node could skip — a known
+  // limitation, recorded in the README, not something this layer pretends to solve.
+  function checkPatientRoots(publicSignals) {
+    if (publicSignals.length !== N_PUBLIC) {
+      return { reason: 'bad-public-signals', error: `expected ${N_PUBLIC} public signals, got ${publicSignals.length}` };
+    }
+    if (!GOVERNANCE_ENFORCE) return null;
+
+    const patientRoot = fieldKey(publicSignals[IDX_PATIENT_RECORD_ROOT]);
+    if (!patientRecordRoots.has(patientRoot)) {
+      return {
+        reason: 'patient-record-root-unknown',
+        error: 'patientRecordRoot is not among the roots currently committed in the DKG — the allergy record this proof was built against is not the committed one',
+        root: patientRoot,
+      };
+    }
+    const labRoot = fieldKey(publicSignals[IDX_LAB_RECORD_ROOT]);
+    if (!labRecordRoots.has(labRoot)) {
+      return {
+        reason: 'lab-record-root-unknown',
+        error: 'labRecordRoot is not among the roots currently committed in the DKG — the lab record this proof was built against is not the committed one',
+        root: labRoot,
+      };
+    }
+    return null;
+  }
+
+  // On-chain revert reasons → stable API reason codes. The raw string is surfaced too, so a
+  // caller can tell a governance mismatch from a pairing failure without parsing prose.
+  const REVERT_REASON_CODE = {
+    'gate: invalid proof': 'invalid-proof',
+    'gate: governance vector unset': 'governance-vector-unset',
+    'gate: governance vector mismatch': 'governance-vector-mismatch',
+    'gate: issuanceTime in future': 'issuance-time-in-future',
+    'gate: issuanceTime too old': 'issuance-time-too-old',
+    'gate: validFor not approved': 'valid-for-not-approved',
+    'DecisionRegistry: stmtHash already recorded': 'replay',
+    'DecisionRegistry: caller is not the acceptance gate': 'not-the-gate',
+  };
+
+  const revertReason = (e) =>
+    e?.revert?.args?.[0] ?? e?.reason ?? e?.shortMessage ?? e?.message ?? '';
+
+  // snarkjs proof/publicSignals → the calldata shape both the verifier and the gate take.
+  async function solidityCallData(proof, publicSignals) {
+    return JSON.parse('[' + (await snarkjs.groth16.exportSolidityCallData(proof, publicSignals)) + ']');
+  }
+
+  // Pairing check alone, as a view call (no state, no gas).
   async function verifyOnChain(proof, publicSignals) {
-    const calldata = await snarkjs.groth16.exportSolidityCallData(proof, publicSignals);
-    const [a, b, c, input] = JSON.parse('[' + calldata + ']');
+    const [a, b, c, input] = await solidityCallData(proof, publicSignals);
     return verifier.verifyProof(a, b, c, input);
   }
 
@@ -136,9 +332,21 @@ async function main() {
   });
 
   app.get('/health', (_req, res) =>
-    res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, chainId: CHAIN_ID }));
+    res.json({ ok: true, registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, gate: gateAddr, chainId: CHAIN_ID }));
   app.get('/address', (_req, res) =>
-    res.json({ registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, chainId: CHAIN_ID }));
+    res.json({ registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, gate: gateAddr, chainId: CHAIN_ID }));
+
+  // Admin gate for the state-publication and administrative-record endpoints. Disabled
+  // outright when ADMIN_TOKEN is unset, so a default deployment exposes neither.
+  function requireAdmin(req, res, next) {
+    if (!ADMIN_TOKEN) {
+      return res.status(503).json({ error: 'admin endpoints are disabled — set ADMIN_TOKEN to enable them' });
+    }
+    if (req.get('x-admin-token') !== ADMIN_TOKEN) {
+      return res.status(403).json({ error: 'x-admin-token header missing or incorrect' });
+    }
+    return next();
+  }
 
   // ── Governance (minimal DAO over clinical policies) ─────────────────────────
   const memberIdx = (v) => {
@@ -163,28 +371,13 @@ async function main() {
   });
 
   // A DAO member proposes a policy for approval. Body: policy fields + { member: idx }.
-  // Sends a state-changing tx resilient to nonce drift. Account 0 signs both DAO governance
-  // txs (memberWallets[0]) and DecisionRegistry writes (wallet) via SEPARATE NonceManagers on
-  // the same account, so their cached nonces can diverge ("nonce too low/incorrect"). reset()
-  // refetches the pending nonce from the node; retry once on a nonce error.
-  async function sendTx(manager, buildTx) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        manager.reset();
-        const tx = await buildTx();
-        return await tx.wait();
-      } catch (e) {
-        if (attempt === 0 && /nonce/i.test(e.message || '')) continue;
-        throw e;
-      }
-    }
-  }
+  // All state-changing txs go through sendFrom (explicit mined-count nonce).
 
   app.post('/governance/propose', async (req, res) => {
     try {
       const i = memberIdx(req.body?.member);
       const h = req.body?.hash || policyHash(req.body || {});
-      const receipt = await sendTx(memberWallets[i], () => governance.connect(memberWallets[i]).propose(h));
+      const receipt = await daoSend(i, (s, o) => governance.connect(s).propose(h, o));
       const id = Number(await governance.proposalCount()) - 1;
       if (req.body?.label || req.body?.kind || req.body?.fields) {
         proposalMeta.set(h, { label: req.body.label ?? null, kind: req.body.kind ?? null, fields: req.body.fields ?? null });
@@ -200,7 +393,7 @@ async function main() {
       const i = memberIdx(req.body?.member);
       const id = Number(req.body?.id);
       if (!Number.isInteger(id)) return res.status(400).json({ error: 'id is required' });
-      const receipt = await sendTx(memberWallets[i], () => governance.connect(memberWallets[i]).vote(id));
+      const receipt = await daoSend(i, (s, o) => governance.connect(s).vote(id, o));
       const p = await governance.proposals(id);
       res.json({ proposalId: id, voter: memberAddrs[i], voteCount: Number(p.voteCount), approved: p.approved, policyHash: p.policyHash, txHash: receipt.hash });
     } catch (e) { res.status(400).json({ error: e.message }); }
@@ -246,61 +439,185 @@ async function main() {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
+  // ── Governance vector (CLASS A public inputs) ───────────────────────────────
+  // Publication channel for the DKG-derived governance constants. Proposing goes through
+  // the DAO like any other commitment; activating requires that approval to exist.
+  app.get('/governance/vector', async (_req, res) => {
+    try {
+      res.json({
+        hash: await governance.governanceVectorHash(),
+        enforced: GOVERNANCE_ENFORCE,
+        indices: GOV_VECTOR_IDX,
+      });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Body: { vector: [16 decimal strings] } or the config layout under { governanceVector }.
+  app.post('/governance/vector', async (req, res) => {
+    try {
+      const raw = req.body?.vector ?? (req.body?.governanceVector && govVectorFromConfig(req.body.governanceVector));
+      if (!Array.isArray(raw) || raw.length !== 16) {
+        return res.status(400).json({ error: 'vector[16] (or governanceVector{}) is required' });
+      }
+      const vector = raw.map((v) => BigInt(v));
+      const hash = await approveAndActivateGovVector(vector);
+      res.json({ hash, active: await governance.governanceVectorHash() });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // ── DKG-published root sets (CLASS B) ───────────────────────────────────────
+  // MFSSIA owns the patient-record and lab-record trees; this is the channel through which
+  // it publishes their current roots. There is no DKG read-path in this repo yet, so the
+  // publication is a push guarded by ADMIN_TOKEN rather than a pull.
+  app.get('/admin/roots', (_req, res) =>
+    res.json({
+      patientRecordRoots: [...patientRecordRoots],
+      labRecordRoots: [...labRecordRoots],
+      enforced: GOVERNANCE_ENFORCE,
+    }));
+
+  // Body: { patientRecordRoots: [...], labRecordRoots: [...], mode: 'replace' | 'add' }.
+  // 'replace' (default) retires roots that are no longer current — a superseded patient
+  // record must stop being provable, otherwise a stale allergy-free tree stays valid.
+  app.post('/admin/roots', requireAdmin, (req, res) => {
+    try {
+      const mode = req.body?.mode === 'add' ? 'add' : 'replace';
+      const apply = (set, values) => {
+        if (!Array.isArray(values)) return;
+        if (mode === 'replace') set.clear();
+        for (const v of values) set.add(fieldKey(v));
+      };
+      apply(patientRecordRoots, req.body?.patientRecordRoots);
+      apply(labRecordRoots, req.body?.labRecordRoots);
+      res.json({
+        mode,
+        patientRecordRoots: [...patientRecordRoots],
+        labRecordRoots: [...labRecordRoots],
+      });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // Body: { durations: [seconds, ...] } — replaces the approved set through the DAO.
+  app.post('/governance/validfor', async (req, res) => {
+    try {
+      const durations = req.body?.durations;
+      if (!Array.isArray(durations) || durations.length === 0) {
+        return res.status(400).json({ error: 'durations[] is required' });
+      }
+      const hash = await approveAndActivateValidFor(durations);
+      res.json({ hash, approved: (await governance.approvedValidForList()).map(String) });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  app.get('/governance/validfor', async (_req, res) => {
+    try {
+      res.json({ approved: (await governance.approvedValidForList()).map(String) });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
   // Verify a proof on-chain WITHOUT recording (view only). Used before consent is checked,
   // so the registry receives only decisions that are actually acted on (dispensed).
+  // `verified` is the pairing check alone (unchanged for existing callers); `accepted` also
+  // runs the gate's CLASS A/C checks and the node's CLASS B check, without writing.
   app.post('/verify', async (req, res) => {
     try {
       const { proof, publicSignals } = req.body || {};
       if (!proof || !Array.isArray(publicSignals)) {
         return res.status(400).json({ error: 'proof and publicSignals[] are required' });
       }
-      res.json({ verified: await verifyOnChain(proof, publicSignals) });
+      const verified = await verifyOnChain(proof, publicSignals);
+      if (!verified) return res.json({ verified: false, accepted: false, reason: 'invalid-proof' });
+
+      const patientRoots = checkPatientRoots(publicSignals);
+      if (patientRoots) return res.json({ verified: true, accepted: false, ...patientRoots });
+
+      try {
+        const [, , , input] = await solidityCallData(proof, publicSignals);
+        await gate.previewChecks.staticCall(input);
+        res.json({ verified: true, accepted: true });
+      } catch (e) {
+        const revert = revertReason(e);
+        res.json({ verified: true, accepted: false, reason: REVERT_REASON_CODE[revert] ?? 'gate-rejected', revert });
+      }
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
   });
 
-  // Verify a proof on-chain and, if valid, record the decision.
+  // Verify a proof and record the decision — a thin relay onto AcceptanceGate.verifyAndRecord.
+  // The node no longer decides anything about CLASS A or CLASS C: the chain does, in one
+  // transaction, and the registry accepts writes from nowhere else. All this handler does is
+  // apply the CLASS B check it still owns, forward the call, and surface the revert reason.
   app.post('/verify-and-record', async (req, res) => {
     try {
       const { proof, publicSignals } = req.body || {};
       if (!proof || !Array.isArray(publicSignals)) {
         return res.status(400).json({ error: 'proof and publicSignals[] are required' });
       }
-      const valid = await verifyOnChain(proof, publicSignals);
-      if (!valid) return res.json({ verified: false });
 
-      const outcome = String(publicSignals[IDX_OUTCOME]) === '1';
-      const h = toBytes32(publicSignals[IDX_STMT_HASH]);
-      if (await registry.isRecorded(h)) {
-        return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
+      const rejection = checkPatientRoots(publicSignals);
+      if (rejection) return res.status(400).json({ verified: true, recorded: false, ...rejection });
+
+      const [a, b, c, input] = await solidityCallData(proof, publicSignals);
+      let receipt;
+      try {
+        // staticCall first: ganache's eth_estimateGas drops the revert data, so a failing
+        // send surfaces as "missing revert data". The eth_call carries Error(string) intact,
+        // which is what lets a caller tell a governance mismatch from a pairing failure.
+        await gate.verifyAndRecord.staticCall(a, b, c, input);
+        receipt = await sendFrom(relayer, (s, o) => gate.connect(s).verifyAndRecord(a, b, c, input, o));
+      } catch (e) {
+        const revert = revertReason(e);
+        const reason = REVERT_REASON_CODE[revert];
+        // A pairing failure keeps its historical shape: 200 { verified: false }.
+        if (reason === 'invalid-proof') return res.json({ verified: false, recorded: false, reason, revert });
+        if (reason === 'replay') {
+          return res.status(409).json({
+            error: 'stmtHash already recorded (replay)', reason, revert,
+            stmtHash: toBytes32(publicSignals[IDX_STMT_HASH]),
+          });
+        }
+        return res.status(400).json({ verified: true, recorded: false, reason: reason ?? 'gate-rejected', revert });
       }
-      const receipt = await sendTx(wallet, () => registry.record(h, outcome));
+
       res.json({
         verified: true,
-        outcome,
-        stmtHash: h,
+        recorded: true,
+        outcome: String(publicSignals[IDX_OUTCOME]) === '1',
+        stmtHash: toBytes32(publicSignals[IDX_STMT_HASH]),
+        governanceVectorHash: await governance.governanceVectorHash(),
         txHash: receipt.hash,
         blockNumber: receipt.blockNumber,
+        gasUsed: Number(receipt.gasUsed),
       });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
   });
 
-  // Record a decision directly (without on-chain proof verification).
-  app.post('/record', async (req, res) => {
+  // Record a decision NOT backed by a proof. Admin-gated (ADMIN_TOKEN) and written through
+  // recordAdministrative, which emits a distinct event carrying a mandatory reason — an
+  // ungated version of this endpoint would let anyone assert any decision into the
+  // append-only log the registry exists to make trustworthy.
+  app.post('/record', requireAdmin, async (req, res) => {
     try {
-      const { stmtHash, outcome } = req.body || {};
+      const { stmtHash, outcome, reason } = req.body || {};
       if (stmtHash === undefined || stmtHash === null) {
         return res.status(400).json({ error: 'stmtHash is required' });
+      }
+      if (!reason || !String(reason).trim()) {
+        return res.status(400).json({ error: 'reason is required — administrative records must state why no proof was verified' });
       }
       const h = toBytes32(stmtHash);
       if (await registry.isRecorded(h)) {
         return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
       }
-      const receipt = await sendTx(wallet, () => registry.record(h, !!outcome));
-      res.json({ recorded: true, stmtHash: h, outcome: !!outcome, txHash: receipt.hash, blockNumber: receipt.blockNumber });
+      // The registry requires DAO membership for this path, so it is signed by a member.
+      const receipt = await daoSend(0, (s, o) => registry.connect(s).recordAdministrative(h, !!outcome, String(reason), o));
+      res.json({
+        recorded: true, administrative: true, stmtHash: h, outcome: !!outcome,
+        reason: String(reason), txHash: receipt.hash, blockNumber: receipt.blockNumber,
+      });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
@@ -315,17 +632,41 @@ async function main() {
     }
   });
 
-  // Full on-chain decision log: every DecisionRecorded event in the registry.
+  // Full on-chain decision log. Proof-verified entries carry the governance vector hash in
+  // force when they were recorded, so a past decision stays independently re-verifiable even
+  // after the DAO has moved the governance state on.
   app.get('/decisions', async (_req, res) => {
     try {
-      const logs = await registry.queryFilter(registry.filters.DecisionRecorded());
-      const decisions = logs.map((l) => ({
-        stmtHash: l.args.stmtHash,
-        outcome: l.args.outcome,
-        verifier: l.args.verifier,
-        timestamp: Number(l.args.timestamp),
-        blockNumber: l.blockNumber,
-        txHash: l.transactionHash,
+      const [verified, administrative] = await Promise.all([
+        registry.queryFilter(registry.filters.DecisionRecorded()),
+        registry.queryFilter(registry.filters.AdministrativeDecisionRecorded()),
+      ]);
+      const rows = [
+        ...verified.map((l) => ({
+          kind: 'proof-verified', reason: null,
+          governanceVectorHash: l.args.governanceVectorHash, recorder: null, log: l,
+        })),
+        ...administrative.map((l) => ({
+          kind: 'administrative', reason: l.args.reason,
+          governanceVectorHash: null, recorder: l.args.recorder, log: l,
+        })),
+      ].sort((a, b) => a.log.blockNumber - b.log.blockNumber);
+
+      // timestamp/recorder for proof-verified entries live in storage, not in the slimmed
+      // event — the event carries what an auditor cannot reconstruct any other way.
+      const decisions = await Promise.all(rows.map(async ({ kind, reason, governanceVectorHash, recorder, log: l }) => {
+        const stored = await registry.decisions(l.args.stmtHash);
+        return {
+          kind,
+          stmtHash: l.args.stmtHash,
+          outcome: l.args.outcome,
+          verifier: recorder ?? stored.verifier,
+          reason,
+          governanceVectorHash,
+          timestamp: Number(stored.timestamp),
+          blockNumber: l.blockNumber,
+          txHash: l.transactionHash,
+        };
       }));
       res.json({ count: decisions.length, registry: registryAddr, decisions });
     } catch (e) {
@@ -562,11 +903,28 @@ async function main() {
 </script></body></html>`);
   });
 
+  // Seed the committed governance state from the bootstrap config (DKG-derived in
+  // production; see config/governance-state.json). Without it every proof is rejected —
+  // which is the intended behaviour, not a failure mode to paper over.
+  if (govState.governanceVector) {
+    const h = await approveAndActivateGovVector(govVectorFromConfig(govState.governanceVector));
+    console.log(`[evm] governance vector committed ${h} (DAO ${DAO_THRESHOLD}-of-${DAO_MEMBERS})`);
+  } else {
+    console.warn('[evm] no governance vector seeded — /verify-and-record will reject every proof until one is published');
+  }
+  if (Array.isArray(govState.approvedValidFor) && govState.approvedValidFor.length) {
+    await approveAndActivateValidFor(govState.approvedValidFor);
+    console.log(`[evm] approved validity windows: ${govState.approvedValidFor.join(', ')}s`);
+  } else {
+    console.warn('[evm] no approved validity windows seeded — every proof will be rejected by CLASS C');
+  }
+  console.log(`[evm] public-input enforcement: CLASS A + C on-chain (AcceptanceGate ${gateAddr}), CLASS B in-node${GOVERNANCE_ENFORCE ? '' : ' — DISABLED (GOVERNANCE_ENFORCE=false)'}`);
+
   const listener = app.listen(HTTP_PORT, () =>
     console.log(`[evm] HTTP API listening on :${HTTP_PORT}`));
 
   // Allow tests / callers to shut down cleanly.
-  return { server, listener, verifierAddr, registryAddr, governanceAddr };
+  return { server, listener, verifierAddr, registryAddr, governanceAddr, gateAddr };
 }
 
 if (require.main === module) {
