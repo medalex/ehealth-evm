@@ -41,10 +41,20 @@ contract MinimalGovernance {
     uint256 public constant GOV_VECTOR_LEN = 16;
     bytes32 public governanceVectorHash;
 
+    // ---- approved prescription validity windows (CLASS C) ----
+    // The set of deltaMax values the DAO permits. Anything else lets a prover grant itself
+    // an arbitrary window. Kept as mapping + list: O(1) for the gate, enumerable for audit.
+    mapping(uint256 => bool) public isApprovedValidFor;
+    uint256[] private approvedValidFor;
+
     event Proposed(uint256 indexed id, bytes32 indexed policyHash, address indexed proposer);
     event Voted(uint256 indexed id, address indexed voter, uint256 voteCount);
     event Approved(uint256 indexed id, bytes32 indexed policyHash);
-    event GovernanceVectorUpdated(bytes32 indexed hash);
+    // The full vector travels in the event, not just its hash: a decision's
+    // DecisionRecorded carries the hash in force at the time, and an auditor must be able to
+    // recover the actual governance state it commits to from the logs alone.
+    event GovernanceVectorUpdated(bytes32 indexed hash, uint256[GOV_VECTOR_LEN] vector);
+    event ApprovedValidForUpdated(bytes32 indexed hash, uint256[] durations);
 
     modifier onlyMember() {
         require(isMember[msg.sender], "not a DAO member");
@@ -127,6 +137,35 @@ contract MinimalGovernance {
         require(isApproved[h], "governance vector not DAO-approved");
         require(h != governanceVectorHash, "already active");
         governanceVectorHash = h;
-        emit GovernanceVectorUpdated(h);
+        emit GovernanceVectorUpdated(h, v);
+    }
+
+    // ---- approved validity windows ----
+
+    function hashValidForSet(uint256[] calldata durations) public pure returns (bytes32) {
+        return keccak256(abi.encode(durations));
+    }
+
+    /// @notice Replace the approved validity-window set. Same k-of-n path as the governance
+    ///         vector: the set must already be approved as a commitment before it can be
+    ///         published here.
+    function setApprovedValidFor(uint256[] calldata durations) external onlyMember {
+        bytes32 h = hashValidForSet(durations);
+        require(isApproved[h], "validFor set not DAO-approved");
+
+        // Replace, don't merge: a window the DAO retired must stop being accepted.
+        for (uint256 i = 0; i < approvedValidFor.length; i++) {
+            isApprovedValidFor[approvedValidFor[i]] = false;
+        }
+        delete approvedValidFor;
+        for (uint256 i = 0; i < durations.length; i++) {
+            isApprovedValidFor[durations[i]] = true;
+            approvedValidFor.push(durations[i]);
+        }
+        emit ApprovedValidForUpdated(h, durations);
+    }
+
+    function approvedValidForList() external view returns (uint256[] memory) {
+        return approvedValidFor;
     }
 }

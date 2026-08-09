@@ -23,6 +23,8 @@ const forgedCredentialRoot = require('./fixtures/attack-forged-credential-root.j
 const foreignPatientRoot = require('./fixtures/attack-foreign-patient-root.json');
 const futureIssuance = require('./fixtures/attack-future-issuance.json');
 const unapprovedValidFor = require('./fixtures/attack-unapproved-validfor.json');
+const { ethers } = require('ethers');
+const altGovernanceVector = require('./fixtures/alt-governance-vector.json');
 const { main } = require('../index.js');
 
 let app;
@@ -80,9 +82,14 @@ test('verify-and-record: valid proof verifies on-chain and is recorded', async (
 
   // The decision is now queryable on-chain, and logged as proof-verified.
   assert.strictEqual(await isRecorded(fixture.publicSignals[1]), true);
+  const committed = (await (await fetch(BASE + '/governance/vector')).json()).hash;
+  assert.strictEqual(j.governanceVectorHash, committed);
+
   const log = await (await fetch(BASE + '/decisions')).json();
   const entry = log.decisions.find((d) => BigInt(d.stmtHash) === BigInt(fixture.publicSignals[1]));
   assert.strictEqual(entry.kind, 'proof-verified');
+  // DecisionRecorded carries the governance version the decision was accepted under.
+  assert.strictEqual(entry.governanceVectorHash, committed);
 });
 
 test('verify-and-record: replaying the same proof is rejected (409)', async () => {
@@ -97,9 +104,9 @@ test('verify-and-record: tampered public signal fails on-chain verification', as
   const res = await post('/verify-and-record', bad);
   const j = await res.json();
   assert.strictEqual(j.verified, false);
-  // A pairing failure carries no `reason` — it is a different failure mode from a
-  // public-input rejection, and the two must stay distinguishable.
-  assert.strictEqual(j.reason, undefined);
+  // A pairing failure reverts with its own reason, distinct from any public-input rejection.
+  assert.strictEqual(j.reason, 'invalid-proof');
+  assert.strictEqual(j.revert, 'gate: invalid proof');
 });
 
 // ── Public-input checks: CLASS A / B / C ──────────────────────────────────────
@@ -119,8 +126,7 @@ test('CLASS A: a self-issued credential registry root is a governance mismatch, 
   assert.strictEqual(j.verified, true);      // distinguishable from the pairing failure above
   assert.strictEqual(j.recorded, false);
   assert.strictEqual(j.reason, 'governance-vector-mismatch');
-  assert.match(j.error, /governance state/i);
-  assert.notStrictEqual(j.suppliedHash, j.committedHash);
+  assert.strictEqual(j.revert, 'gate: governance vector mismatch'); // on-chain, not node-side
 
   assert.strictEqual(await isRecorded(forgedCredentialRoot.publicSignals[1]), false);
   assert.strictEqual(await decisionCount(), before, 'a rejected proof must leave the registry untouched');
@@ -159,6 +165,7 @@ test('CLASS C: an issuanceTime far in the future is rejected', async () => {
   const j = await res.json();
   assert.strictEqual(j.verified, true);
   assert.strictEqual(j.reason, 'issuance-time-in-future');
+  assert.strictEqual(j.revert, 'gate: issuanceTime in future');
 
   assert.strictEqual(await isRecorded(futureIssuance.publicSignals[1]), false);
   assert.strictEqual(await decisionCount(), before);
@@ -171,10 +178,71 @@ test('CLASS C: a validFor outside the approved windows is rejected', async () =>
   const j = await res.json();
   assert.strictEqual(j.verified, true);
   assert.strictEqual(j.reason, 'valid-for-not-approved');
-  assert.strictEqual(j.validFor, '12345');
+  assert.strictEqual(j.revert, 'gate: validFor not approved');
 
   assert.strictEqual(await isRecorded(unapprovedValidFor.publicSignals[1]), false);
   assert.strictEqual(await decisionCount(), before);
+});
+
+// ── Enforcement lives on-chain, not in the node ───────────────────────────────
+
+test('record() reverts for any caller other than the AcceptanceGate', async () => {
+  const before = await decisionCount();
+  const addr = await (await fetch(BASE + '/address')).json();
+  const provider = new ethers.JsonRpcProvider('http://127.0.0.1:' + process.env.RPC_PORT, undefined, { cacheTimeout: -1 });
+  // An account with no role at all — the bypass the off-chain-only design allowed.
+  const outsider = ethers.Wallet.createRandom().connect(provider);
+  const funder = await provider.getSigner(0);
+  await (await funder.sendTransaction({ to: outsider.address, value: ethers.parseEther('1') })).wait();
+
+  const registry = new ethers.Contract(
+    addr.registry,
+    ['function record(bytes32,bool,bytes32)', 'function isRecorded(bytes32) view returns (bool)'],
+    outsider);
+  const stmt = ethers.hexlify(ethers.randomBytes(32));
+
+  await assert.rejects(
+    () => registry.record.staticCall(stmt, true, ethers.ZeroHash),
+    (e) => {
+      assert.strictEqual(e.reason, 'DecisionRegistry: caller is not the acceptance gate');
+      return true;
+    });
+
+  assert.strictEqual(await registry.isRecorded(stmt), false);
+  assert.strictEqual(await decisionCount(), before, 'nothing recorded by the bypass attempt');
+});
+
+test('governance-version binding: moving the vector invalidates proofs made under the old one', async () => {
+  // altGovernanceVector is a valid proof built with maxDosages[0] = 10 instead of 65535 —
+  // i.e. under a different governance state. Rejected while the original vector is committed.
+  const first = await post('/verify-and-record', altGovernanceVector);
+  assert.strictEqual(first.status, 400);
+  assert.strictEqual((await first.json()).revert, 'gate: governance vector mismatch');
+
+  // Commit the alternate vector through the DAO.
+  const A = [4, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22];
+  const altVector = A.map((i) => altGovernanceVector.publicSignals[i]);
+  const pub = await post('/governance/vector', { vector: altVector });
+  assert.strictEqual(pub.status, 200);
+  const altHash = (await pub.json()).active;
+
+  // Now it is accepted, and the decision is stamped with the NEW governance version.
+  const second = await post('/verify-and-record', altGovernanceVector);
+  assert.strictEqual(second.status, 200);
+  const j = await second.json();
+  assert.strictEqual(j.recorded, true);
+  assert.strictEqual(j.governanceVectorHash, altHash);
+
+  // And the happy-path fixture — valid under the PREVIOUS vector — no longer verifies.
+  // The gate checks CLASS A before the registry's replay guard, so this is a genuine
+  // governance-version rejection and not a replay of the earlier recording.
+  const stale = await post('/verify-and-record', fixture);
+  assert.strictEqual(stale.status, 400);
+  assert.strictEqual((await stale.json()).revert, 'gate: governance vector mismatch');
+
+  // Restore the original vector so the remaining tests see the seeded state.
+  const origVector = A.map((i) => fixture.publicSignals[i]);
+  assert.strictEqual((await post('/governance/vector', { vector: origVector })).status, 200);
 });
 
 // ── Administrative records ────────────────────────────────────────────────────
