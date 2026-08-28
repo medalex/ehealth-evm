@@ -83,29 +83,25 @@ Set `GOVERNANCE_ENFORCE=false` to fall back to pairing-only verification.
 | POST | `/verify-and-record` | `{ proof, publicSignals }` | CLASS B in-node, then relays to `AcceptanceGate.verifyAndRecord` (pairing + CLASS A + CLASS C + record). `{ verified, recorded, outcome, governanceVectorHash, txHash, gasUsed }`; `400 { reason, revert }` on a failed check; `409` if already recorded |
 | POST | `/verify` | `{ proof, publicSignals }` | no write: `verified` = pairing check, `accepted` = all checks (via `previewChecks`) |
 | POST | `/governance/validfor` | `{ durations: [s, ...] }` | replace the CLASS C approved set through the DAO |
-| POST | `/record` | `{ stmtHash, outcome, reason }` | **admin-gated** administrative record; emits `AdministrativeDecisionRecorded` |
 | POST | `/governance/vector` | `{ vector[16] }` | publish the CLASS A commitment through the DAO |
 | GET | `/governance/vector` | — | `{ hash, enforced, indices }` |
 | POST | `/admin/roots` | `{ patientRecordRoots, labRecordRoots, mode }` | **admin-gated**; publish the CLASS B sets (`mode: replace \| add`) |
 | GET | `/admin/roots` | — | the current sets |
 | GET | `/decision/:stmtHash` | — | `{ recorded: bool }` |
-| GET | `/decisions` | — | full log; each entry tagged `kind: proof-verified \| administrative` |
+| GET | `/decisions` | — | full log; every entry carries the `governanceVectorHash` it was accepted under |
 | GET | `/address` | — | `{ registry, verifier, governance, gate, chainId }` |
 | GET | `/health` | — | liveness |
 
 `stmtHash` is the BN254 field element (decimal string) at `publicSignals[1]`;
 `outcome` is `publicSignals[0]`. `stmtHash` maps to a `bytes32` leaf on-chain.
 
-### Administrative records
+### One way into the log
 
-`POST /record` writes a decision that **no proof backs**. It requires an `x-admin-token`
-header matching `ADMIN_TOKEN` (unset ⇒ the endpoint is disabled) and a mandatory `reason`,
-and it writes through `recordAdministrative`, which emits a distinct event. The append-only
-log therefore never conflates "the pairing check and the public-input checks passed" with
-"an operator asserted it" — `GET /decisions` tags every entry with its `kind`.
-
-`recordAdministrative` is DAO-gated on-chain (`isMember(msg.sender)`), so the HTTP token is
-an additional gate rather than the only one.
+The registry has a single state-changing entry point, `record()`, and it reverts for every
+caller except the gate. There is deliberately no administrative path that writes a decision
+no proof backs: such a path existed here and was removed, because nothing in the system
+needed it and its presence weakened what the log means. A test asserts that `record()`
+remains the only external non-view function on the contract.
 
 ### Environment
 
@@ -113,7 +109,7 @@ an additional gate rather than the only one.
 |---|---|---|
 | `GOVERNANCE_ENFORCE` | `true` | run the CLASS A/B/C public-input checks |
 | `GOVERNANCE_STATE` | `config/governance-state.json` | bootstrap seed for the committed state |
-| `ADMIN_TOKEN` | *(unset)* | enables `/record` and `/admin/roots` |
+| `ADMIN_TOKEN` | *(unset)* | enables `/admin/roots` |
 
 
 The `issuanceTime` bounds are on-chain constants in `AcceptanceGate`

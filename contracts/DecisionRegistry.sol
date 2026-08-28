@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-interface IMembership {
-    function isMember(address account) external view returns (bool);
-}
-
 /// @title DecisionRegistry
 /// @notice Immutable on-chain registry of prescription acceptance decisions.
 ///         Each prescription proof carries a unique stmtHash; the registry records the
@@ -28,8 +24,6 @@ contract DecisionRegistry {
 
     /// @notice The only address permitted to call record(). Set once at construction.
     address public immutable gate;
-    /// @notice DAO membership source for the administrative path.
-    IMembership public immutable governance;
 
     /// @dev governanceVectorHash is the governance state in force when the decision was
     ///      recorded. Without it a past decision cannot be re-verified: the DAO overwrites
@@ -42,22 +36,9 @@ contract DecisionRegistry {
         bytes32 governanceVectorHash
     );
 
-    /// @notice Emitted instead of DecisionRecorded when a decision is entered
-    ///         administratively — i.e. asserted by a DAO member rather than backed by a
-    ///         verified proof. Kept as a separate event so the audit trail never conflates
-    ///         "the proof and the public-input checks passed" with "someone said so".
-    event AdministrativeDecisionRecorded(
-        bytes32 indexed stmtHash,
-        bool outcome,
-        address indexed recorder,
-        uint256 timestamp,
-        string reason
-    );
-
-    constructor(address _gate, address _governance) {
-        require(_gate != address(0) && _governance != address(0), "DecisionRegistry: zero address");
+    constructor(address _gate) {
+        require(_gate != address(0), "DecisionRegistry: zero address");
         gate = _gate;
-        governance = IMembership(_governance);
     }
 
     /// @notice Record a proof-backed decision. Callable ONLY by the AcceptanceGate, so the
@@ -68,17 +49,6 @@ contract DecisionRegistry {
         require(!decisions[stmtHash].exists, "DecisionRegistry: stmtHash already recorded");
         decisions[stmtHash] = Decision(true, outcome, block.timestamp, msg.sender, governanceVectorHash);
         emit DecisionRecorded(stmtHash, outcome, governanceVectorHash);
-    }
-
-    /// @notice Record a decision that is NOT backed by a verified proof. DAO-gated, with a
-    ///         mandatory reason and a distinct event, so an administratively entered
-    ///         decision is identifiable in the log forever.
-    function recordAdministrative(bytes32 stmtHash, bool outcome, string calldata reason) external {
-        require(governance.isMember(msg.sender), "DecisionRegistry: caller is not a DAO member");
-        require(!decisions[stmtHash].exists, "DecisionRegistry: stmtHash already recorded");
-        require(bytes(reason).length > 0, "DecisionRegistry: reason required");
-        decisions[stmtHash] = Decision(true, outcome, block.timestamp, msg.sender, bytes32(0));
-        emit AdministrativeDecisionRecorded(stmtHash, outcome, msg.sender, block.timestamp, reason);
     }
 
     /// @notice Whether a decision for this stmtHash has been recorded.

@@ -87,7 +87,6 @@ test('verify-and-record: valid proof verifies on-chain and is recorded', async (
 
   const log = await (await fetch(BASE + '/decisions')).json();
   const entry = log.decisions.find((d) => BigInt(d.stmtHash) === BigInt(fixture.publicSignals[1]));
-  assert.strictEqual(entry.kind, 'proof-verified');
   // DecisionRecorded carries the governance version the decision was accepted under.
   assert.strictEqual(entry.governanceVectorHash, committed);
 });
@@ -212,6 +211,17 @@ test('record() reverts for any caller other than the AcceptanceGate', async () =
   assert.strictEqual(await decisionCount(), before, 'nothing recorded by the bypass attempt');
 });
 
+// Structural guard: the registry must keep exactly one way in. The behavioural test above
+// shows record() is gate-only, but that says nothing about a second entry point being added
+// alongside it — which is what an administrative write path used to be here.
+test('the registry exposes no write path other than record()', () => {
+  const src = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'contracts', 'DecisionRegistry.sol'), 'utf8');
+  const writers = [...src.matchAll(/function\s+(\w+)\s*\([^)]*\)\s*external(?!\s+view)/g)].map((m) => m[1]);
+  assert.deepStrictEqual(writers, ['record'],
+    `unexpected state-changing entry point(s): ${writers.join(', ')}`);
+});
+
 test('governance-version binding: moving the vector invalidates proofs made under the old one', async () => {
   // altGovernanceVector is a valid proof built with maxDosages[0] = 10 instead of 65535 —
   // i.e. under a different governance state. Rejected while the original vector is committed.
@@ -245,43 +255,16 @@ test('governance-version binding: moving the vector invalidates proofs made unde
   assert.strictEqual((await post('/governance/vector', { vector: origVector })).status, 200);
 });
 
-// ── Administrative records ────────────────────────────────────────────────────
-
-test('record: administrative path requires the admin token and a reason', async () => {
-  const stmt = '999000111';
-  assert.strictEqual((await post('/record', { stmtHash: stmt, outcome: true })).status, 403);
-  assert.strictEqual(
-    (await post('/record', { stmtHash: stmt, outcome: true }, { 'x-admin-token': 'wrong' })).status, 403);
-  assert.strictEqual((await post('/record', { stmtHash: stmt, outcome: true }, ADMIN)).status, 400);
-});
-
-test('record + decision: administrative records are tagged distinctly in the audit trail', async () => {
-  const stmt = '999000111';
-  const rec = await (await post('/record',
-    { stmtHash: stmt, outcome: true, reason: 'manual override — pharmacy incident 42' }, ADMIN)).json();
-  assert.strictEqual(rec.recorded, true);
-  assert.strictEqual(rec.administrative, true);
-
-  assert.strictEqual(await isRecorded(stmt), true);
-
-  const log = await (await fetch(BASE + '/decisions')).json();
-  const entry = log.decisions.find((d) => BigInt(d.stmtHash) === BigInt(stmt));
-  assert.strictEqual(entry.kind, 'administrative');
-  assert.match(entry.reason, /incident 42/);
-
-  // Replaying the same stmtHash is rejected.
-  assert.strictEqual((await post('/record', { stmtHash: stmt, outcome: true, reason: 'again' }, ADMIN)).status, 409);
-});
-
 test('decisions: on-chain log lists every recorded decision', async () => {
   const r = await (await fetch(BASE + '/decisions')).json();
-  // The verified proofs + the administrative record above are all logged.
-  assert.ok(r.count >= 3, `expected >= 3 decisions, got ${r.count}`);
+  assert.ok(r.count >= 2, `expected >= 2 decisions, got ${r.count}`);
   assert.ok(
     r.decisions.every(
       (d) => d.stmtHash.startsWith('0x') && typeof d.blockNumber === 'number'),
     'each decision carries a bytes32 stmtHash and a block number');
+  // The registry has a single write path, so every entry is proof-backed and carries the
+  // governance state it was accepted under.
   assert.ok(
-    r.decisions.every((d) => d.kind === 'proof-verified' || d.kind === 'administrative'),
-    'every decision states how it got there');
+    r.decisions.every((d) => /^0x[0-9a-f]{64}$/i.test(d.governanceVectorHash)),
+    'every decision records the governance vector in force when it was accepted');
 });

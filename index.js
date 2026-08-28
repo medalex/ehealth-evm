@@ -7,7 +7,6 @@
 //                                                       public-input checks below; if all
 //                                                       pass, records (stmtHash, outcome).
 //                                                       409 = replay, 400 = check failed.
-//   POST /record            { stmtHash, outcome, reason }  → administrative record (admin-gated)
 //   POST /governance/vector { vector[16] }             → publish the CLASS A commitment (DAO)
 //   POST /admin/roots       { patientRecordRoots, labRecordRoots }  → publish CLASS B sets
 //   GET  /decision/:hash                               → { recorded: bool }
@@ -59,7 +58,7 @@ const GOV_STATE_PATH = process.env.GOVERNANCE_STATE
 // Enforcement of the public-input checks. On by default: a proof that is not pinned to the
 // committed governance state is exactly the attack these checks exist to stop.
 const GOVERNANCE_ENFORCE = String(process.env.GOVERNANCE_ENFORCE ?? 'true') !== 'false';
-// Shared secret for the state-publication and administrative-record endpoints.
+// Shared secret for the state-publication endpoints.
 // Unset (the default) disables those endpoints entirely.
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 
@@ -172,7 +171,7 @@ async function main() {
   const registryNonce = await provider.getTransactionCount(deployerAddr, 'latest');
   const predictedGate = ethers.getCreateAddress({ from: deployerAddr, nonce: registryNonce + 1 });
 
-  const registry = await deploy(artifacts.registry, wallet, [predictedGate, governanceAddr]);
+  const registry = await deploy(artifacts.registry, wallet, [predictedGate]);
   const registryAddr = await registry.getAddress();
   const gate = await deploy(artifacts.gate, wallet, [verifierAddr, governanceAddr, registryAddr]);
   const gateAddr = await gate.getAddress();
@@ -336,8 +335,8 @@ async function main() {
   app.get('/address', (_req, res) =>
     res.json({ registry: registryAddr, verifier: verifierAddr, governance: governanceAddr, gate: gateAddr, chainId: CHAIN_ID }));
 
-  // Admin gate for the state-publication and administrative-record endpoints. Disabled
-  // outright when ADMIN_TOKEN is unset, so a default deployment exposes neither.
+  // Admin gate for the state-publication endpoints. Disabled outright when ADMIN_TOKEN is
+  // unset, so a default deployment exposes none of them.
   function requireAdmin(req, res, next) {
     if (!ADMIN_TOKEN) {
       return res.status(503).json({ error: 'admin endpoints are disabled — set ADMIN_TOKEN to enable them' });
@@ -595,34 +594,6 @@ async function main() {
     }
   });
 
-  // Record a decision NOT backed by a proof. Admin-gated (ADMIN_TOKEN) and written through
-  // recordAdministrative, which emits a distinct event carrying a mandatory reason — an
-  // ungated version of this endpoint would let anyone assert any decision into the
-  // append-only log the registry exists to make trustworthy.
-  app.post('/record', requireAdmin, async (req, res) => {
-    try {
-      const { stmtHash, outcome, reason } = req.body || {};
-      if (stmtHash === undefined || stmtHash === null) {
-        return res.status(400).json({ error: 'stmtHash is required' });
-      }
-      if (!reason || !String(reason).trim()) {
-        return res.status(400).json({ error: 'reason is required — administrative records must state why no proof was verified' });
-      }
-      const h = toBytes32(stmtHash);
-      if (await registry.isRecorded(h)) {
-        return res.status(409).json({ error: 'stmtHash already recorded (replay)', stmtHash: h });
-      }
-      // The registry requires DAO membership for this path, so it is signed by a member.
-      const receipt = await daoSend(0, (s, o) => registry.connect(s).recordAdministrative(h, !!outcome, String(reason), o));
-      res.json({
-        recorded: true, administrative: true, stmtHash: h, outcome: !!outcome,
-        reason: String(reason), txHash: receipt.hash, blockNumber: receipt.blockNumber,
-      });
-    } catch (e) {
-      res.status(400).json({ error: e.message });
-    }
-  });
-
   app.get('/decision/:stmtHash', async (req, res) => {
     try {
       const h = toBytes32(req.params.stmtHash);
@@ -632,37 +603,24 @@ async function main() {
     }
   });
 
-  // Full on-chain decision log. Proof-verified entries carry the governance vector hash in
-  // force when they were recorded, so a past decision stays independently re-verifiable even
-  // after the DAO has moved the governance state on.
+  // Full on-chain decision log. Every entry carries the governance vector hash in force when
+  // it was recorded, so a past decision stays independently re-verifiable even after the DAO
+  // has moved the governance state on.
   app.get('/decisions', async (_req, res) => {
     try {
-      const [verified, administrative] = await Promise.all([
-        registry.queryFilter(registry.filters.DecisionRecorded()),
-        registry.queryFilter(registry.filters.AdministrativeDecisionRecorded()),
-      ]);
-      const rows = [
-        ...verified.map((l) => ({
-          kind: 'proof-verified', reason: null,
-          governanceVectorHash: l.args.governanceVectorHash, recorder: null, log: l,
-        })),
-        ...administrative.map((l) => ({
-          kind: 'administrative', reason: l.args.reason,
-          governanceVectorHash: null, recorder: l.args.recorder, log: l,
-        })),
-      ].sort((a, b) => a.log.blockNumber - b.log.blockNumber);
+      const rows = (await registry.queryFilter(registry.filters.DecisionRecorded()))
+        .slice()
+        .sort((a, b) => a.blockNumber - b.blockNumber);
 
-      // timestamp/recorder for proof-verified entries live in storage, not in the slimmed
-      // event — the event carries what an auditor cannot reconstruct any other way.
-      const decisions = await Promise.all(rows.map(async ({ kind, reason, governanceVectorHash, recorder, log: l }) => {
+      // timestamp/verifier live in storage, not in the slimmed event — the event carries
+      // what an auditor cannot reconstruct any other way.
+      const decisions = await Promise.all(rows.map(async (l) => {
         const stored = await registry.decisions(l.args.stmtHash);
         return {
-          kind,
           stmtHash: l.args.stmtHash,
           outcome: l.args.outcome,
-          verifier: recorder ?? stored.verifier,
-          reason,
-          governanceVectorHash,
+          verifier: stored.verifier,
+          governanceVectorHash: l.args.governanceVectorHash,
           timestamp: Number(stored.timestamp),
           blockNumber: l.blockNumber,
           txHash: l.transactionHash,
