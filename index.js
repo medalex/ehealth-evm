@@ -403,6 +403,21 @@ async function main() {
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
+  // The artifact of an approved proposal was published to the DKG: reported by the DAO monitor once MFSSIA
+  // has anchored it, and shown there instead of the Publish button. Off-chain and display-only, like the
+  // label. Body: { id, ual }.
+  app.post('/governance/published', async (req, res) => {
+    try {
+      const id = Number(req.body?.id);
+      if (!Number.isInteger(id)) return res.status(400).json({ error: 'id is required' });
+      const p = await governance.proposals(id);
+      if (!p.approved) return res.status(400).json({ error: `proposal ${id} is not approved` });
+      const meta = proposalMeta.get(p.policyHash) || { label: null, kind: null, fields: null };
+      proposalMeta.set(p.policyHash, { ...meta, published: { ual: req.body?.ual ?? null, at: new Date().toISOString() } });
+      res.json({ proposalId: id, published: true });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
   // List proposals + DAO config.
   app.get('/governance/proposals', async (_req, res) => {
     try {
@@ -415,6 +430,7 @@ async function main() {
           id: i, policyHash: p.policyHash, voteCount: Number(p.voteCount),
           approved: p.approved, proposer: p.proposer,
           label: meta.label ?? null, kind: meta.kind ?? null, fields: meta.fields ?? null,
+          published: meta.published ?? null,
         });
       }
       res.json({ count: n, threshold: Number(await governance.threshold()), quorumPercent: DAO_PERCENT, members: memberAddrs, proposals });
@@ -746,6 +762,7 @@ async function main() {
  const short=a=>a?a.slice(0,6)+'…'+a.slice(-4):'';
  const mi={};
  const pending={};   // proposalId -> {kind, fields}  (remembered so Publish knows the artifact)
+ const publishing={};   // proposalId -> true while its Publish request runs (the button stays disabled)
  function post(url,body){ return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
    .then(function(r){ return r.json().catch(function(){return {};}).then(function(b){ return {ok:r.ok,status:r.status,b:b}; }); }); }
  function val(id){ return document.getElementById(id).value.trim(); }
@@ -820,11 +837,14 @@ async function main() {
  async function publish(id){
    const p=pending[id];
    if(!p){ alert('No local fields for #'+id+' — propose it from this page first.'); return; }
-   const url=p.kind==='policy'?(MF+'/policies'):(p.kind==='terminology'?(MF+'/terminology'):(MF+'/bridges'));
-   const res=await post(url,p.fields);
-   if(!res.ok){ const b=res.b.message||res.b; alert('Publish failed: '+((b&&b.error)||res.b.error||res.status)); }
-   else alert('Published to DKG ✓ (UAL '+((res.b.data||res.b).UAL||'')+')');
-   load();
+   if(publishing[id]) return;
+   publishing[id]=true; load();
+   try{
+     const url=p.kind==='policy'?(MF+'/policies'):(p.kind==='terminology'?(MF+'/terminology'):(MF+'/bridges'));
+     const res=await post(url,p.fields);
+     if(!res.ok){ const b=res.b.message||res.b; alert('Publish failed: '+((b&&b.error)||res.b.error||res.status)); }
+     else await post('/governance/published',{id:id,ual:(res.b.data||res.b).UAL||null});
+   } finally { delete publishing[id]; load(); }
  }
  async function vote(id,member){
    const res=await post('/governance/vote',{id:id,member:member});
@@ -847,7 +867,11 @@ async function main() {
      const st=x.approved?'<span class="chip badge-a">✓ approved</span>':'<span class="chip badge-p">voting</span>';
      const item=x.label?x.label:'<span class="mono">'+x.policyHash.slice(0,14)+'…</span>'+(x.kind?' <span class="text-muted">('+x.kind+')</span>':'');
      let action;
-     if(x.approved) action = pending[x.id]
+     if(x.approved) action = x.published
+       ? '<span class="ok" title="'+(x.published.ual||'')+'">✓ published to DKG</span>'+(x.published.ual?'<div class="mono small text-muted">'+x.published.ual+'</div>':'')
+       : publishing[x.id]
+       ? '<button class="btn btn-sm btn-success py-0 px-1" disabled>Publishing…</button>'
+       : pending[x.id]
        ? '<button class="btn btn-sm btn-success py-0 px-1" onclick="publish('+x.id+')">Publish → DKG</button>'
        : '<span class="no">—</span>';
      else action = Array.from({length:nMembers},(_,i)=>
