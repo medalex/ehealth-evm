@@ -127,6 +127,9 @@ async function main() {
   const server = ganache.server({
     wallet: { mnemonic: MNEMONIC },
     chain: { chainId: CHAIN_ID },
+    // Blocks on a fixed interval, as on a real network: without it a block exists only when a
+    // transaction arrives, and block.timestamp (the gate's clock) stands still in between.
+    miner: { blockTime: 2 },
     logging: { quiet: true },
   });
   await server.listen(RPC_PORT, '0.0.0.0');
@@ -136,7 +139,9 @@ async function main() {
   // cacheTimeout: -1 disables ethers' result cache. With the default 250 ms, "latest" can
   // still resolve to the previous block right after a tx is mined, so /decisions could omit
   // a decision that was already recorded — an audit log must never read stale.
-  const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`, undefined, { cacheTimeout: -1 });
+  // pollingInterval: a tx now waits for the next interval block; the default 4 s poll would add
+  // up to 4 s more to each of them.
+  const provider = new ethers.JsonRpcProvider(`http://127.0.0.1:${RPC_PORT}`, undefined, { cacheTimeout: -1, pollingInterval: 250 });
   // NonceManager tracks the nonce locally so sequential deploys/txs don't collide when
   // ganache's pending-nonce lags behind (which otherwise lands both contracts on one address).
   const wallet = new ethers.NonceManager(ethers.Wallet.fromPhrase(MNEMONIC).connect(provider));
